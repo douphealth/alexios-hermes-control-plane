@@ -12,6 +12,7 @@ with workflow.unsafe.imports_passed_through():
     )
     from alexios_hermes_control_plane.activities.notifications import notify_telegram
     from alexios_hermes_control_plane.activities.outcomes import (
+        baseline_measurable,
         capture_gsc_baselines,
         record_autonomous_mutation,
     )
@@ -211,6 +212,22 @@ class AutonomousGrowthWorkflow:
                             )
                         except Exception:
                             baseline = {}
+
+                        # A change without a Search Console baseline for its page cannot be
+                        # measured, so it is not made. patched(): running workflows replay as is.
+                        if workflow.patched(
+                            "skip-unmeasurable-baseline"
+                        ) and not baseline_measurable(baseline):
+                            execution_skips.append(
+                                {
+                                    "target": mutation.target_url,
+                                    "site_id": site_id,
+                                    "mutation_id": mutation.mutation_id,
+                                    "eligible": False,
+                                    "reason": "NO_MEASURABLE_GSC_BASELINE",
+                                }
+                            )
+                            continue
 
                         apply_args = [mutation_payload, snapshot, requested_mode.value]
                         applied_payload = cast(
