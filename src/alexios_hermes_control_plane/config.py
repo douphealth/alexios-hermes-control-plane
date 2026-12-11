@@ -87,6 +87,8 @@ class Settings(BaseSettings):
     # [{"name": "ops", "sha256": "<hex>", "scopes": ["runs:read", "runs:write", ...]}]
     api_tokens_json: str | None = None
     api_rate_limit_per_minute: int = Field(default=60, ge=1, le=6000)
+    # Reverse proxies whose X-Forwarded-For is trusted for client addresses (uvicorn syntax).
+    api_trusted_proxies: str = "127.0.0.1"
 
     # Optional {model: {"input_per_mtok": usd, "output_per_mtok": usd}}; unpriced: NULL cost.
     model_pricing_json: str | None = None
@@ -149,12 +151,14 @@ class Settings(BaseSettings):
         return self.app_env == "production"
 
     def assert_secure_telegram_config(self) -> None:
+        """Fail closed in every environment: an unauthenticated webhook or an empty allowlist
+        would let anyone who finds the URL start runs or write feedback."""
         if not self.telegram_bot_token:
             raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
-        if self.is_production and not self.telegram_webhook_secret:
-            raise RuntimeError("TELEGRAM_WEBHOOK_SECRET is required in production")
-        if self.is_production and not self.allowed_telegram_users:
-            raise RuntimeError("TELEGRAM_ALLOWED_USER_IDS must be explicit in production")
+        if not self.telegram_webhook_secret:
+            raise RuntimeError("TELEGRAM_WEBHOOK_SECRET is required")
+        if not self.allowed_telegram_users:
+            raise RuntimeError("TELEGRAM_ALLOWED_USER_IDS must list the allowed Telegram users")
 
     def assert_autonomous_write_safety(self) -> None:
         production_requested = self.autonomous_growth_mode == "PRODUCTION_APPROVED"

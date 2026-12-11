@@ -5,16 +5,17 @@ import asyncpg  # type: ignore[import-untyped]
 
 
 class Ledger:
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, pool: asyncpg.Pool | None = None) -> None:
         self.database_url = database_url
-        self._pool: asyncpg.Pool | None = None
+        self._pool: asyncpg.Pool | None = pool
+        self._owns_pool = pool is None
 
     async def connect(self) -> None:
         if self._pool is None:
             self._pool = await asyncpg.create_pool(self.database_url, min_size=1, max_size=8)
 
     async def close(self) -> None:
-        if self._pool is not None:
+        if self._pool is not None and self._owns_pool:
             await self._pool.close()
             self._pool = None
 
