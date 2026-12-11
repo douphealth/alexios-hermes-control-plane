@@ -1,17 +1,12 @@
 from functools import lru_cache
-from urllib.parse import urlparse
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from alexios_hermes_control_plane.services.identity import site_key as _site_key
 
-def _site_key(value: str) -> str:
-    """A site_id, hostname or URL as one comparable key: lowercase host without "www."."""
-    text = value.strip().lower()
-    if "://" in text:
-        text = urlparse(text).hostname or ""
-    text = text.split("/", 1)[0]
-    return text[4:] if text.startswith("www.") else text
+# Reasoning efforts the configured providers accept (openai.types.shared_params.ReasoningEffort).
+REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 
 
 class Settings(BaseSettings):
@@ -27,11 +22,14 @@ class Settings(BaseSettings):
     temporal_task_queue: str = "alexios-hermes-control-plane"
     max_concurrent_activities: int = Field(default=6, ge=1, le=24)
     database_url: str = "postgresql://postgres:postgres@localhost:5432/hermes_control_plane"
+    database_pool_max_size: int = Field(default=10, ge=1, le=50)
     portfolio_sites_json: str | None = None
 
     gsc_service_account_file: str | None = None
     gsc_lookback_days: int = Field(default=28, ge=7, le=90)
     gsc_row_limit: int = Field(default=250, ge=25, le=25000)
+    # Rows read per dimension across pages (startRow pagination); coverage says when it was reached.
+    gsc_max_rows: int = Field(default=5000, ge=25, le=50000)
     gsc_max_sites_per_run: int = Field(default=12, ge=1, le=50)
 
     telegram_bot_token: str | None = None
@@ -79,6 +77,31 @@ class Settings(BaseSettings):
     # Sites whose posts Hermes must not edit for now (another engine owns them): site_ids or public
     # hostnames, comma-separated. Checked when a target is resolved and again before every write.
     wordpress_paused_sites: str = ""
+    # STAGING writes go only to this registry (same shape as WORDPRESS_SITES_JSON; base_url must
+    # be a different host from public_url). Production credentials are never used in STAGING.
+    wordpress_staging_sites_json: str | None = None
+    write_lease_seconds: int = Field(default=900, ge=60, le=3600)
+    url_cooldown_days: int = Field(default=7, ge=1, le=90)
+
+    # API bearer tokens, stored as SHA-256 hashes only:
+    # [{"name": "ops", "sha256": "<hex>", "scopes": ["runs:read", "runs:write", ...]}]
+    api_tokens_json: str | None = None
+    api_rate_limit_per_minute: int = Field(default=60, ge=1, le=6000)
+
+    # Optional {model: {"input_per_mtok": usd, "output_per_mtok": usd}}; unpriced: NULL cost.
+    model_pricing_json: str | None = None
+
+    # Cross-engine coordination (services/coordination.py): sibling engines' published claims.
+    coordination_enabled: bool = True
+    coordination_aeo_repo: str = "douphealth/aeo-optimization"
+    coordination_ace_repo: str = "douphealth/amazon-optimization"
+    coordination_token: str | None = None
+    coordination_stale_days: int = Field(default=2, ge=1, le=14)
+    coordination_edit_days: int = Field(default=3, ge=1, le=60)
+
+    # Index Engine dashboard read API (READ_TOKEN); unset = the integration is reported unavailable.
+    index_engine_url: str | None = None
+    index_engine_read_token: str | None = None
 
     allow_production_writes: bool = Field(default=False)
 
@@ -93,6 +116,19 @@ class Settings(BaseSettings):
         normalized = value.strip().upper()
         if normalized not in {"READ_ONLY", "DRAFT", "STAGING", "PRODUCTION_APPROVED"}:
             raise ValueError("AUTONOMOUS_GROWTH_MODE is invalid")
+        return normalized
+
+    @field_validator(
+        "openai_luna_reasoning",
+        "openai_terra_reasoning",
+        "openai_sol_reasoning",
+        "deepseek_reasoning",
+    )
+    @classmethod
+    def validate_reasoning_effort(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in REASONING_EFFORTS:
+            raise ValueError(f"reasoning effort must be one of {sorted(REASONING_EFFORTS)}")
         return normalized
 
     @property
@@ -123,11 +159,11 @@ class Settings(BaseSettings):
     def assert_autonomous_write_safety(self) -> None:
         production_requested = self.autonomous_growth_mode == "PRODUCTION_APPROVED"
         if production_requested and not self.allow_production_writes:
-            raise RuntimeError(
-                "Autonomous production mode requires ALLOW_PRODUCTION_WRITES=true"
-            )
+            raise RuntimeError("Autonomous production mode requires ALLOW_PRODUCTION_WRITES=true")
         if self.autonomous_growth_mode != "READ_ONLY" and not self.wordpress_sites_json:
             raise RuntimeError("WordPress site credentials are required for autonomous write modes")
+        if self.autonomous_growth_mode == "STAGING" and not self.wordpress_staging_sites_json:
+            raise RuntimeError("STAGING mode requires WORDPRESS_STAGING_SITES_JSON")
 
 
 @lru_cache

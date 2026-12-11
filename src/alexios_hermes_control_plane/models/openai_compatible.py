@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from alexios_hermes_control_plane.services.http import borrowed_client
 from alexios_hermes_control_plane.services.verifier_normalization import normalize_verifier_value
 
 from .base import Invocation, ModelAdapter
@@ -62,7 +63,7 @@ class OpenAICompatibleAdapter[T: BaseModel](ModelAdapter[T]):
             "Content-Type": "application/json",
         }
         started = monotonic()
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with borrowed_client(f"model:{self.base_url}", timeout=self.timeout) as client:
             data, request_id, usage = await self._post(client, headers, payload)
             message = _assistant_message(data)
             try:
@@ -165,17 +166,12 @@ def _validate_schema_value[T: BaseModel](value: object, response_model: type[T])
             raise strict_error from normalization_error
 
 
-def _parse_structured_message[T: BaseModel](
-    message: dict[str, Any], response_model: type[T]
-) -> T:
+def _parse_structured_message[T: BaseModel](message: dict[str, Any], response_model: type[T]) -> T:
     """Accept final/reasoning JSON when it can be canonicalized to the required schema."""
     candidates = _message_candidates(message)
     if not candidates:
         fields = sorted(str(key) for key in message)
-        raise ValueError(
-            "Provider returned no usable structured text; "
-            f"assistant fields={fields}"
-        )
+        raise ValueError(f"Provider returned no usable structured text; assistant fields={fields}")
 
     last_error: ValidationError | None = None
     for candidate in candidates:

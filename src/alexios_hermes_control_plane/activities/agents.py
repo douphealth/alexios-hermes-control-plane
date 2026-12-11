@@ -13,6 +13,7 @@ from alexios_hermes_control_plane.schemas.common import (
     SpecialistOutput,
     VerifierOutput,
 )
+from alexios_hermes_control_plane.services import grounding
 
 _ROLE_ROW_LIMITS = {
     "diagnostician": 10,
@@ -106,66 +107,47 @@ def _compact_context_for_role(role: str, context: dict[str, Any]) -> dict[str, A
 
 def _eligible_specialist_results(
     specialist_results: list[dict[str, Any]],
+    context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return only findings independently cleared by the verifier."""
-    sanitized = deepcopy(specialist_results)
-    for payload in sanitized:
-        findings = payload.get("findings", [])
-        if not isinstance(findings, list):
-            payload["findings"] = []
-            continue
-        eligible: list[dict[str, Any]] = []
-        for finding in findings:
-            if not isinstance(finding, dict):
-                continue
-            verdict = str(finding.get("verification", "UNVERIFIED"))
-            if verdict == "GROUNDED":
-                eligible.append(finding)
-            elif verdict == "PARTIAL":
-                raw_confidence = finding.get("confidence", 0.0)
-                confidence = (
-                    float(raw_confidence) if isinstance(raw_confidence, (int, float)) else 0.0
-                )
-                finding["confidence"] = round(confidence * 0.5, 4)
-                eligible.append(finding)
-        payload["findings"] = eligible
-        evidence_ids: list[str] = []
-        for finding in eligible:
-            raw_ids = finding.get("evidence_ids", [])
-            if isinstance(raw_ids, list):
-                evidence_ids.extend(str(item) for item in raw_ids)
-        payload["evidence_ids"] = sorted(set(evidence_ids))
-    return sanitized
+    """Verifier-cleared findings only (GROUNDED, or PARTIAL at half confidence), with
+    role-namespaced unique ids and only evidence ids present in the run context."""
+    index = grounding.EvidenceIndex.from_context(context or {})
+    eligible, _rejected = grounding.eligible_findings(deepcopy(specialist_results), index)
+    return eligible
 
 
 def _force_unverified(output: SpecialistOutput) -> SpecialistOutput:
     """Specialists may propose findings, but only the independent verifier can ground them."""
     copied = output.model_copy(deep=True)
     copied.findings = [
-        finding.model_copy(update={"verification": "UNVERIFIED"})
-        for finding in copied.findings
+        finding.model_copy(update={"verification": "UNVERIFIED"}) for finding in copied.findings
     ]
     return copied
 
 
 @activity.defn
-async def run_specialist(
-    role: str, objective: str, context: dict[str, Any]
-) -> dict[str, Any]:
+async def run_specialist(role: str, objective: str, context: dict[str, Any]) -> dict[str, Any]:
     if role not in SPECIALIST_ROLES:
         raise ValueError(f"Unsupported specialist role: {role}")
-    registry = ModelRegistry(get_settings())
+    registry = ModelRegistry.shared(get_settings())
     target = registry.get(role)
     model_context = _compact_context_for_role(role, context)
     invocation = await target.adapter.invoke_structured(
         model=target.model,
         system=ROLE_PROMPTS[role],
-        user=(f"Objective: {objective}\n" f"Context JSON: {_compact_json(model_context)}"),
+        user=(f"Objective: {objective}\nContext JSON: {_compact_json(model_context)}"),
         response_model=SpecialistOutput,
         prompt_cache_key=f"ahcp:{role}:{PROMPT_VERSION}",
     )
     typed_output = SpecialistOutput.model_validate(invocation.output)
     output = _force_unverified(typed_output)
+    namespaced = grounding.namespace_findings(
+        role, [finding.model_dump(mode="json") for finding in output.findings]
+    )
+    output.findings = [
+        finding.model_copy(update={"finding_id": item["finding_id"]})
+        for finding, item in zip(output.findings, namespaced, strict=True)
+    ]
     result = AgentResult(
         **output.model_dump(),
         agent=role,
@@ -185,7 +167,7 @@ async def run_verifier(
     objective: str, specialist_results: list[dict[str, Any]], context: dict[str, Any]
 ) -> dict[str, Any]:
     """Independent grounding check; returns verdicts without mutating findings."""
-    registry = ModelRegistry(get_settings())
+    registry = ModelRegistry.shared(get_settings())
     target = registry.get("verifier")
     model_context = _compact_context_for_role("verifier", context)
     invocation = await target.adapter.invoke_structured(
@@ -222,7 +204,10 @@ async def run_judge(
     """Final judge with deterministic evidence eligibility and decision scoring."""
     from alexios_hermes_control_plane.services.scoring import decision_score
 
-    eligible_results = _eligible_specialist_results(specialist_results)
+    index = grounding.EvidenceIndex.from_context(context)
+    eligible_results, rejected_findings = grounding.eligible_findings(
+        deepcopy(specialist_results), index
+    )
     eligible_count = sum(
         len(findings)
         for item in eligible_results
@@ -231,6 +216,7 @@ async def run_judge(
     if eligible_count == 0:
         return {
             "judge_output": JudgeOutput(interventions=[]).model_dump(mode="json"),
+            "grounding": {"accepted": 0, "rejected": [], "rejected_findings": rejected_findings},
             "telemetry": {
                 "agent": "judge",
                 "model": "not-invoked",
@@ -243,7 +229,7 @@ async def run_judge(
             },
         }
 
-    registry = ModelRegistry(get_settings())
+    registry = ModelRegistry.shared(get_settings())
     target = registry.get("judge")
     model_context = _compact_context_for_role("judge", context)
     invocation = await target.adapter.invoke_structured(
@@ -258,8 +244,15 @@ async def run_judge(
         prompt_cache_key=f"ahcp:judge:{PROMPT_VERSION}",
     )
     judge_output = JudgeOutput.model_validate(invocation.output)
+    sites = context.get("sites", [])
+    grounded = grounding.ground_interventions(
+        judge_output.interventions,
+        eligible_results,
+        index,
+        sites if isinstance(sites, list) else [],
+    )
     scored = []
-    for intervention in judge_output.interventions:
+    for intervention in grounded.interventions:
         score = decision_score(
             impact=intervention.impact,
             confidence=intervention.confidence,
@@ -269,10 +262,11 @@ async def run_judge(
             time_to_signal=intervention.time_to_signal,
         )
         scored.append(intervention.model_copy(update={"decision_score": score}))
-    ranked = sorted(scored, key=lambda item: (item.decision_score or 0), reverse=True)
+    ranked = sorted(scored, key=lambda item: item.decision_score or 0, reverse=True)
     reranked = [item.model_copy(update={"rank": index}) for index, item in enumerate(ranked, 1)]
     return {
         "judge_output": JudgeOutput(interventions=reranked).model_dump(mode="json"),
+        "grounding": {**grounded.summary(), "rejected_findings": rejected_findings},
         "telemetry": {
             "agent": "judge",
             "model": target.model,

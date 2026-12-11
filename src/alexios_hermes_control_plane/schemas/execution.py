@@ -1,4 +1,5 @@
 from enum import StrEnum
+from typing import Any
 
 from pydantic import Field, model_validator
 
@@ -25,6 +26,11 @@ class WordPressSnapshot(StrictModel):
     title_raw: str
     content_raw: str
     modified_gmt: str | None = None
+    # Version and identity evidence captured with the snapshot (absent on legacy payloads).
+    title_sha256: str | None = None
+    content_sha256: str | None = None
+    mode: str | None = None
+    public_signals: dict[str, Any] | None = None
 
 
 class WordPressMutation(StrictModel):
@@ -62,3 +68,7 @@ class MutationReceipt(StrictModel):
     backup_path: str | None = None
     validation_error: str | None = None
     rolled_back: bool = False
+    # Reservation protocol (activities/write_safety.py); absent on legacy receipts.
+    fencing_token: int | None = None
+    field: str | None = None
+    detail: str | None = None

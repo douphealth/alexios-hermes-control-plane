@@ -1,0 +1,69 @@
+"""Shared fixtures. Database tests run only when AHCP_TEST_DATABASE_URL names a disposable
+PostgreSQL database (pgvector available) whose name contains "test": the schema is rebuilt from
+db/migrations once per session, and write-safety tables are emptied before each test."""
+
+import asyncio
+import os
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import asyncpg  # type: ignore[import-untyped]
+import pytest
+
+from alexios_hermes_control_plane import db
+from alexios_hermes_control_plane.config import get_settings
+
+TEST_DSN = os.environ.get("AHCP_TEST_DATABASE_URL", "")
+MIGRATIONS = Path(__file__).resolve().parents[1] / "db" / "migrations"
+_TABLES = (
+    "write_intents",
+    "write_leases",
+    "control_flags",
+    "write_authorizations",
+    "api_idempotency",
+    "api_audit_log",
+    "autonomous_mutations",
+)
+
+
+async def _rebuild_schema(dsn: str) -> tuple[list[str], list[str]]:
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
+    finally:
+        await connection.close()
+    first = await db.migrate(dsn, MIGRATIONS)
+    second = await db.migrate(dsn, MIGRATIONS)
+    return first, second
+
+
+@pytest.fixture(scope="session")
+def migrated_dsn() -> Iterator[str]:
+    if not TEST_DSN:
+        pytest.skip("AHCP_TEST_DATABASE_URL is not set")
+    name = urlsplit(TEST_DSN).path.lstrip("/")
+    if "test" not in name:
+        pytest.fail("AHCP_TEST_DATABASE_URL must name a disposable database containing 'test'")
+    first, second = asyncio.run(_rebuild_schema(TEST_DSN))
+    assert first == sorted(p.name for p in MIGRATIONS.glob("*.sql"))
+    assert second == []  # re-running is a no-op
+    yield TEST_DSN
+
+
+@pytest.fixture
+async def database(
+    migrated_dsn: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> AsyncIterator[asyncpg.Pool]:
+    monkeypatch.setenv("DATABASE_URL", migrated_dsn)
+    monkeypatch.setenv("COORDINATION_ENABLED", "false")
+    monkeypatch.setenv("WORDPRESS_BACKUP_DIR", str(tmp_path / "backups"))
+    monkeypatch.delenv("WORDPRESS_PAUSED_SITES", raising=False)
+    get_settings.cache_clear()
+    pool = await db.pool()
+    await pool.execute(f"TRUNCATE {', '.join(_TABLES)} RESTART IDENTITY CASCADE")
+    try:
+        yield pool
+    finally:
+        await db.close_pools()
+        get_settings.cache_clear()

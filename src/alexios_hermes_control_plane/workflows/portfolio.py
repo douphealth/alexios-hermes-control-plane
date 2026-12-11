@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import timedelta
 from typing import Any, cast
 
@@ -108,13 +109,20 @@ class PortfolioOptimizationWorkflow:
             )
             judge_output = JudgeOutput.model_validate(judge_payload["judge_output"])
             judge_telemetry = cast(dict[str, Any], judge_payload["telemetry"])
+            grounding_summary = judge_payload.get("grounding")
             judge_record: dict[str, Any] = {
                 **judge_telemetry,
                 "status": "SUCCESS",
                 "summary": f"Selected {len(judge_output.interventions)} interventions",
                 "findings": [],
-                "evidence_ids": [],
-                "assumptions": [],
+                "evidence_ids": sorted(
+                    {eid for item in judge_output.interventions for eid in item.evidence_ids}
+                ),
+                "assumptions": (
+                    [f"grounding={json.dumps(grounding_summary, sort_keys=True)[:1900]}"]
+                    if grounding_summary
+                    else []
+                ),
                 "error": None,
             }
             await workflow.execute_activity(

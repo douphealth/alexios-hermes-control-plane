@@ -2,6 +2,7 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 
 class StrictModel(BaseModel):
@@ -96,6 +97,10 @@ class Intervention(StrictModel):
     evidence_ids: list[str] = Field(default_factory=list)
     expected_signal: str
     decision_score: float | None = Field(default=None, ge=0, le=100)
+    # Set by services/grounding.py, never by a model: hidden from the structured-output schema.
+    finding_ids: SkipJsonSchema[list[str]] = Field(default_factory=list)
+    production_eligible: SkipJsonSchema[bool] = False
+    grounding: SkipJsonSchema[list[str]] = Field(default_factory=list)
 
 
 class VerifierOutput(StrictModel):

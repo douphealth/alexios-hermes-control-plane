@@ -1,8 +1,9 @@
 from time import monotonic
 from typing import Any, TypeVar
 
-import httpx
 from pydantic import BaseModel
+
+from alexios_hermes_control_plane.services.http import borrowed_client
 
 from .base import Invocation, ModelAdapter
 
@@ -52,7 +53,7 @@ class ResponsesCompatibleAdapter[T: BaseModel](ModelAdapter[T]):
             payload["reasoning"] = {"effort": self.reasoning_effort}
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         started = monotonic()
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with borrowed_client(f"model:{self.base_url}", timeout=self.timeout) as client:
             response = await client.post(
                 f"{self.base_url}/responses", headers=headers, json=payload
             )

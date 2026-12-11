@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 
 from pydantic import BaseModel
@@ -17,6 +18,22 @@ class ModelTarget:
 
 
 class ModelRegistry:
+    _shared: dict[tuple[int, int], "ModelRegistry"] = {}
+
+    @classmethod
+    def shared(cls, settings: Settings) -> "ModelRegistry":
+        """One registry (and one pooled HTTP client per provider) per settings object and loop."""
+        try:
+            loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            loop_id = 0
+        key = (id(settings), loop_id)
+        registry = cls._shared.get(key)
+        if registry is None or registry.settings is not settings:
+            registry = cls(settings)
+            cls._shared[key] = registry
+        return registry
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._targets: dict[str, ModelTarget] = {}

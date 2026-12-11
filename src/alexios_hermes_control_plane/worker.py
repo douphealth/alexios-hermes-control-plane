@@ -33,11 +33,22 @@ from alexios_hermes_control_plane.activities.outcomes import (
 from alexios_hermes_control_plane.activities.technical_evidence import collect_technical_evidence
 from alexios_hermes_control_plane.activities.wordpress import (
     wordpress_apply_mutation,
+    wordpress_apply_reserved,
     wordpress_read_target,
+    wordpress_read_target_v2,
+    wordpress_reconcile_intent,
     wordpress_rollback_mutation,
+    wordpress_rollback_reserved,
     wordpress_validate_mutation,
+    wordpress_validate_reserved,
 )
 from alexios_hermes_control_plane.activities.wordpress_registry import wordpress_resolve_site
+from alexios_hermes_control_plane.activities.write_safety import (
+    list_unresolved_writes,
+    mark_write_outcome,
+    release_write,
+    reserve_write,
+)
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.workflows.autonomous import AutonomousGrowthWorkflow
 from alexios_hermes_control_plane.workflows.measurement import OutcomeMeasurementWorkflow
@@ -83,6 +94,15 @@ async def main() -> None:
             wordpress_apply_mutation,
             wordpress_validate_mutation,
             wordpress_rollback_mutation,
+            wordpress_read_target_v2,
+            wordpress_apply_reserved,
+            wordpress_validate_reserved,
+            wordpress_rollback_reserved,
+            wordpress_reconcile_intent,
+            reserve_write,
+            release_write,
+            mark_write_outcome,
+            list_unresolved_writes,
         ],
         max_concurrent_activities=settings.max_concurrent_activities,
     )
