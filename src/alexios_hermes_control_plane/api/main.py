@@ -30,6 +30,7 @@ from alexios_hermes_control_plane.api.security import (
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.schemas.common import PortfolioRunRequest, RunMode
 from alexios_hermes_control_plane.services import controls
+from alexios_hermes_control_plane.services.capabilities import capabilities
 from alexios_hermes_control_plane.services.ledger import Ledger
 from alexios_hermes_control_plane.services.redaction import install_log_redaction, redact
 from alexios_hermes_control_plane.services.telegram import (
@@ -309,6 +310,12 @@ async def resolve_write(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.get("/v1/capabilities")
+async def list_capabilities(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    """Integrations this deployment can reach, each with its verified contract or the reason not."""
+    return {"capabilities": capabilities(get_settings())}
+
+
 @app.get("/v1/console/summary")
 async def console_summary(principal: Principal = RUNS_READ) -> dict[str, Any]:
     """One read for an operator console (Mission Control): recent runs, controls, writes."""
@@ -322,6 +329,7 @@ async def console_summary(principal: Principal = RUNS_READ) -> dict[str, Any]:
         "controls": control_state,
         "attention": [w for w in writes if w["state"] in unresolved],
         "production_writes_enabled": get_settings().allow_production_writes,
+        "capabilities": capabilities(get_settings()),
     }
 
 

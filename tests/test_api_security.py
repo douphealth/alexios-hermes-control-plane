@@ -325,3 +325,16 @@ async def test_telegram_webhook_is_authenticated_allowlisted_and_deduplicated(
     get_settings.cache_clear()
     closed = await api.post(hook, json=telegram_update(5), headers=good)
     assert closed.status_code == 503  # an empty allowlist fails closed in every environment
+
+
+async def test_capabilities_are_authenticated_and_honest(api: httpx.AsyncClient) -> None:
+    assert (await api.get("/v1/capabilities")).status_code == 401
+    response = await api.get("/v1/capabilities", headers=auth(READER))
+    assert response.status_code == 200
+    by_id = {c["id"]: c for c in response.json()["capabilities"]}
+    for unverified in ("backlink_command_center", "growthpilot_ai"):
+        assert by_id[unverified]["status"] == "UNAVAILABLE"
+        assert by_id[unverified]["contract"] == ""
+    assert by_id["technical_probe"]["status"] == "AVAILABLE"
+    summary = await api.get("/v1/console/summary", headers=auth(READER))
+    assert "capabilities" in summary.json()

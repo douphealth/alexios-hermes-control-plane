@@ -10,6 +10,7 @@ from alexios_hermes_control_plane.activities.context import (
 )
 from alexios_hermes_control_plane.activities.evidence import collect_gsc_evidence
 from alexios_hermes_control_plane.activities.implementation import run_implementer
+from alexios_hermes_control_plane.activities.index_engine import collect_index_engine_evidence
 from alexios_hermes_control_plane.activities.ledger import (
     ledger_complete_run,
     ledger_create_run,
@@ -75,6 +76,7 @@ async def main() -> None:
             load_context_config,
             registry_configured_roles,
             collect_gsc_evidence,
+            collect_index_engine_evidence,
             collect_technical_evidence,
             capture_gsc_baselines,
             record_autonomous_mutation,

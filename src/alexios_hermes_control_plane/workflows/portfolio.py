@@ -18,6 +18,9 @@ with workflow.unsafe.imports_passed_through():
         registry_configured_roles,
     )
     from alexios_hermes_control_plane.activities.evidence import collect_gsc_evidence
+    from alexios_hermes_control_plane.activities.index_engine import (
+        collect_index_engine_evidence,
+    )
     from alexios_hermes_control_plane.activities.ledger import (
         ledger_complete_run,
         ledger_create_run,
@@ -50,6 +53,8 @@ with workflow.unsafe.imports_passed_through():
 
 # Replay marker: runs started before this patch keep calling every model unconditionally.
 _ANALYSIS_EFFICIENCY = "analysis-efficiency-v1"
+# Replay marker: runs started before this patch collect GSC and technical evidence only.
+_INDEX_ENGINE_EVIDENCE = "index-engine-evidence-v1"
 
 
 def _failed_specialist_payload(role: str, exc: BaseException) -> dict[str, Any]:
@@ -302,18 +307,25 @@ class PortfolioOptimizationWorkflow:
                 retry_policy=RetryPolicy(maximum_attempts=2),
             ),
         )
-        gsc = cast(dict[str, Any], gsc_result)
-        technical = cast(dict[str, Any], technical_result)
-        gsc_evidence = cast(list[dict[str, Any]], gsc.get("evidence", []))
-        technical_evidence = cast(list[dict[str, Any]], technical.get("evidence", []))
-        evidence = gsc_evidence + technical_evidence
-        notes = [
-            str(gsc.get("note", "GSC evidence collection returned no note.")),
-            str(technical.get("note", "Technical evidence collection returned no note.")),
-        ]
-        errors = cast(list[str], gsc.get("errors", [])) + cast(
-            list[str], technical.get("errors", [])
-        )
+        sources = [cast(dict[str, Any], gsc_result), cast(dict[str, Any], technical_result)]
+        if workflow.patched(_INDEX_ENGINE_EVIDENCE):
+            index_result = await workflow.execute_activity(
+                collect_index_engine_evidence,
+                args=[config_sites],
+                start_to_close_timeout=timedelta(minutes=1),
+                retry_policy=RetryPolicy(maximum_attempts=2),
+            )
+            sources.append(cast(dict[str, Any], index_result))
+        evidence: list[dict[str, Any]] = []
+        notes: list[str] = []
+        errors: list[str] = []
+        for source in sources:
+            evidence.extend(cast(list[dict[str, Any]], source.get("evidence", [])))
+            notes.append(str(source.get("note", "Evidence collection returned no note.")))
+            errors.extend(cast(list[str], source.get("errors", [])))
+        unavailable = cast(list[str], config.get("unavailable", []))
+        if unavailable:
+            notes.append("Unavailable evidence sources: " + "; ".join(unavailable))
         if errors:
             notes.append("Connector errors: " + " | ".join(errors[:10]))
         return {
