@@ -60,11 +60,11 @@ import asyncio
 from alexios_hermes_control_plane.autonomous_scheduler import run_cycle
 
 
-growth_id, measurement_id = asyncio.run(run_cycle())
-if not growth_id:
-    raise SystemExit("autonomous growth cycle was not enabled")
-print(f"PRODUCTION_GROWTH_WORKFLOW_ID={growth_id}")
-print(f"PRODUCTION_MEASUREMENT_WORKFLOW_ID={measurement_id}")
+growth_schedule, measurement_schedule = asyncio.run(run_cycle())
+if not growth_schedule:
+    raise SystemExit("autonomous growth is disabled or failed its safety assertion")
+print(f"PRODUCTION_GROWTH_SCHEDULE_ID={growth_schedule}")
+print(f"PRODUCTION_MEASUREMENT_SCHEDULE_ID={measurement_schedule}")
 print("PRODUCTION_CYCLE_ENSURED=true")
 PY
 

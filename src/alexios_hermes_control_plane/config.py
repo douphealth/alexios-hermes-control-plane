@@ -65,6 +65,7 @@ class Settings(BaseSettings):
 
     autonomous_growth_enabled: bool = False
     autonomous_growth_interval_hours: int = Field(default=24, ge=1, le=168)
+    autonomous_measurement_hour_utc: int = Field(default=6, ge=0, le=23)
     autonomous_growth_mode: str = "DRAFT"
     autonomous_growth_objective: str = (
         "Improve existing portfolio URLs for organic traffic, SEO, GEO, AEO, AI visibility, "

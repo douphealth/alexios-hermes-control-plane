@@ -88,14 +88,14 @@ docker compose --env-file "$ENV_FILE" up -d --force-recreate scheduler
 SCHEDULER_ID="$(docker compose --env-file "$ENV_FILE" ps -q scheduler)"
 [[ -n "$SCHEDULER_ID" ]] || fail "scheduler is not running"
 
-printf 'Verifying scheduler runtime contains exactly-once implementation...\n'
+printf 'Verifying scheduler runtime reconciles Temporal Schedules (overlap SKIP)...\n'
 docker compose --env-file "$ENV_FILE" exec -T scheduler python - <<'PY' \
-  || fail "scheduler runtime does not contain expected exactly-once implementation"
+  || fail "scheduler runtime does not contain the Temporal Schedules implementation"
 import inspect
 import alexios_hermes_control_plane.autonomous_scheduler as scheduler
 
 source = inspect.getsource(scheduler)
-required = ("ALLOW_DUPLICATE_FAILED_ONLY", "started=%s")
+required = ("ScheduleOverlapPolicy.SKIP", "def ensure_schedules", "fail closed")
 if not all(marker in source for marker in required):
     raise SystemExit(1)
 PY
@@ -107,7 +107,7 @@ if [[ "$ENABLED" == "true" ]]; then
     SCHEDULER_ID="$(docker compose --env-file "$ENV_FILE" ps -q scheduler)"
     [[ -n "$SCHEDULER_ID" ]] || fail "scheduler exited before workflow verification"
     if docker compose --env-file "$ENV_FILE" logs --no-color scheduler 2>&1 \
-      | grep -q 'autonomous growth cycle ensured workflow_id=autonomous-growth-'; then
+      | grep -q 'autonomous growth schedule ensured schedule_id=autonomous-growth action=.* paused=false'; then
       verified=true
       break
     fi
@@ -115,7 +115,7 @@ if [[ "$ENABLED" == "true" ]]; then
   done
   [[ "$verified" == "true" ]] || {
     docker compose --env-file "$ENV_FILE" logs --tail=120 scheduler >&2 || true
-    fail "scheduler did not confirm autonomous workflow satisfaction within 60 seconds"
+    fail "scheduler did not confirm an unpaused autonomous-growth schedule within 60 seconds"
   }
 fi
 
