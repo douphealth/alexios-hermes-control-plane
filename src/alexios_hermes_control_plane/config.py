@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     gsc_row_limit: int = Field(default=250, ge=25, le=25000)
     # Rows read per dimension across pages (startRow pagination); coverage says when it was reached.
     gsc_max_rows: int = Field(default=5000, ge=25, le=50000)
+    # Days between today and the last day with final GSC data; windows end there so the current
+    # and previous windows are equally complete.
+    gsc_final_lag_days: int = Field(default=3, ge=2, le=7)
     gsc_max_sites_per_run: int = Field(default=12, ge=1, le=50)
 
     telegram_bot_token: str | None = None
