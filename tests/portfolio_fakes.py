@@ -165,6 +165,7 @@ async def prepare_analysis(
         "fingerprint": "f" * 64,
         "reused_from_run_id": reuse["run_id"] if reuse else None,
         "result": reuse["result"] if reuse else None,
+        "budget": SCENARIO.get("budget"),
     }
 
 

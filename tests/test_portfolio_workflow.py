@@ -232,3 +232,47 @@ async def test_agent_cost_recorded_only_when_priced(
         ("priced", Decimal("1.800000")),
         ("unpriced", None),
     ]
+
+
+async def test_exhausted_budget_calls_no_model() -> None:
+    budget = {"limit_usd": "5.00", "spent_usd": "5.20", "exhausted": True}
+    result = await run(budget=budget)
+    assert model_calls() == []
+    assert result["notes"][0].startswith("BUDGET_EXHAUSTED")
+    assert result["interventions"] == []
+
+
+def test_budget_without_pricing_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from alexios_hermes_control_plane.config import Settings
+
+    monkeypatch.delenv("MODEL_PRICING_JSON", raising=False)
+    with pytest.raises(ValueError, match="MODEL_PRICING_JSON"):
+        Settings(model_daily_budget_usd=5.0)
+
+
+async def test_evidence_lineage_and_budget_state(
+    database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MODEL_PRICING_JSON", '{"m": {"input_per_mtok": 1, "output_per_mtok": 1}}')
+    monkeypatch.setenv("MODEL_DAILY_BUDGET_USD", "1.0")
+    get_settings.cache_clear()
+    for run_id in ("a", "b"):
+        await database.execute(
+            "INSERT INTO runs(run_id, objective, mode, status) "
+            "VALUES($1,'grow','READ_ONLY','DONE')",
+            run_id,
+        )
+    first = await ledger_prepare_analysis("a", "grow", "READ_ONLY", _context())
+    assert first["evidence_stored"] == 1
+    assert first["budget"] == {"limit_usd": "1.0", "spent_usd": "0", "exhausted": False}
+    await database.execute(
+        "INSERT INTO agent_results(run_id, agent, model, prompt_version, result_json, cost_usd)"
+        " VALUES('a','strategist','m','p','{}'::jsonb, 1.25)"
+    )
+    second = await ledger_prepare_analysis("b", "grow", "READ_ONLY", _context())
+    assert second["budget"]["exhausted"] is True
+    assert await database.fetchval("SELECT count(*) FROM evidence_items") == 1
+    links = await database.fetch("SELECT run_id FROM run_evidence ORDER BY run_id")
+    assert [r["run_id"] for r in links] == ["a", "b"]
+    stored = await database.fetchrow("SELECT source, site_id, payload FROM evidence_items")
+    assert stored["source"] == "google_search_console" and stored["site_id"] == "gearuptofit"

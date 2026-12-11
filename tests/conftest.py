@@ -25,6 +25,7 @@ _TABLES = (
     "api_audit_log",
     "autonomous_mutations",
     "runs",
+    "evidence_items",
 )
 
 

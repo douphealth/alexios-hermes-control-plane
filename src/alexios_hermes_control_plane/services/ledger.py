@@ -109,6 +109,50 @@ class Ledger:
             "UPDATE runs SET input_fingerprint=$2 WHERE run_id=$1", run_id, fingerprint
         )
 
+    async def store_evidence(self, run_id: str, items: list[dict[str, Any]]) -> int:
+        """Persist the run's evidence (deduplicated by content-addressed id) and link it."""
+        rows = [item for item in items if isinstance(item, dict) and item.get("evidence_id")]
+        if not rows:
+            return 0
+        await self.connect()
+        assert self._pool is not None
+        async with self._pool.acquire() as connection, connection.transaction():
+            await connection.executemany(
+                """
+                INSERT INTO evidence_items(
+                    evidence_id, source, site_id, kind, payload_hash, summary, payload
+                ) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)
+                ON CONFLICT (evidence_id) DO UPDATE SET last_seen_at = now()
+                """,
+                [
+                    (
+                        str(item["evidence_id"]),
+                        str(item.get("source", "unknown")),
+                        _str_or_none(item.get("site_id")),
+                        _str_or_none(item.get("kind")),
+                        _str_or_none(item.get("payload_hash")),
+                        str(item.get("summary", ""))[:4000],
+                        json.dumps(item.get("payload") or {}, default=str),
+                    )
+                    for item in rows
+                ],
+            )
+            await connection.executemany(
+                "INSERT INTO run_evidence(run_id, evidence_id) VALUES($1,$2) "
+                "ON CONFLICT DO NOTHING",
+                [(run_id, str(item["evidence_id"])) for item in rows],
+            )
+        return len(rows)
+
+    async def model_spend_today(self) -> Decimal:
+        await self.connect()
+        assert self._pool is not None
+        value = await self._pool.fetchval(
+            "SELECT coalesce(sum(cost_usd), 0) FROM agent_results "
+            "WHERE created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+        )
+        return Decimal(str(value))
+
     async def reusable_run(
         self, fingerprint: str, exclude_run_id: str, max_age_hours: int
     ) -> tuple[str, dict[str, Any]] | None:

@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from alexios_hermes_control_plane.services.identity import site_key as _site_key
@@ -98,6 +98,8 @@ class Settings(BaseSettings):
 
     # Optional {model: {"input_per_mtok": usd, "output_per_mtok": usd}}; unpriced: NULL cost.
     model_pricing_json: str | None = None
+    # Daily model spend cap in USD (UTC day), summed from priced calls; requires pricing.
+    model_daily_budget_usd: float | None = Field(default=None, gt=0)
 
     # Cross-engine coordination (services/coordination.py): sibling engines' published claims.
     coordination_enabled: bool = True
@@ -173,6 +175,14 @@ class Settings(BaseSettings):
             raise RuntimeError("TELEGRAM_WEBHOOK_SECRET is required")
         if not self.allowed_telegram_users:
             raise RuntimeError("TELEGRAM_ALLOWED_USER_IDS must list the allowed Telegram users")
+
+    @model_validator(mode="after")
+    def budget_requires_pricing(self) -> "Settings":
+        if self.model_daily_budget_usd is not None and not self.model_pricing_json:
+            raise ValueError(
+                "MODEL_DAILY_BUDGET_USD needs MODEL_PRICING_JSON: unpriced spend cannot be capped"
+            )
+        return self
 
     def assert_autonomous_write_safety(self) -> None:
         production_requested = self.autonomous_growth_mode == "PRODUCTION_APPROVED"

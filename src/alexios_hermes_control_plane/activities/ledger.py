@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Any
 
 from temporalio import activity
@@ -76,13 +77,21 @@ async def ledger_prepare_analysis(
     )
     ledger = await _get_ledger()
     await ledger.set_fingerprint(run_id, fingerprint)
+    stored = await ledger.store_evidence(run_id, list(context.get("evidence", [])))
     match = None
     if settings.analysis_reuse_max_age_hours > 0:
         match = await ledger.reusable_run(
             fingerprint, run_id, settings.analysis_reuse_max_age_hours
         )
+    budget: dict[str, Any] | None = None
+    if settings.model_daily_budget_usd is not None:
+        spent = await ledger.model_spend_today()
+        limit = Decimal(str(settings.model_daily_budget_usd))
+        budget = {"limit_usd": str(limit), "spent_usd": str(spent), "exhausted": spent >= limit}
     return {
         "fingerprint": fingerprint,
+        "evidence_stored": stored,
         "reused_from_run_id": match[0] if match else None,
         "result": match[1] if match else None,
+        "budget": budget,
     }

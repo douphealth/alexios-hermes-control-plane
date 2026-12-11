@@ -241,6 +241,19 @@ class PortfolioOptimizationWorkflow:
         prior = prepared.get("result")
         source = prepared.get("reused_from_run_id")
         if not isinstance(prior, dict) or not source:
+            budget = prepared.get("budget")
+            if isinstance(budget, dict) and budget.get("exhausted"):
+                return PortfolioRunResult(
+                    run_id=run_id,
+                    mode=request.mode,
+                    status="NEEDS_VERIFICATION_OR_DATA",
+                    interventions=[],
+                    specialist_results=[],
+                    notes=[
+                        f"BUDGET_EXHAUSTED: model spend today {budget.get('spent_usd')} USD "
+                        f">= limit {budget.get('limit_usd')} USD; no model calls."
+                    ],
+                )
             return None
         return PortfolioRunResult(
             run_id=run_id,
