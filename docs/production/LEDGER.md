@@ -43,3 +43,46 @@ One line per verified fact or decision; newest last. No secrets.
   is GROUNDED. Fields hidden from the model's strict JSON schema (unchanged token cost).
 - Checks: ruff clean, mypy strict 43 files clean, pytest 124 passed with PostgreSQL (90 + 34 skipped
   without it).
+
+## P0 API + P1 + P2 + P3 (verified 2026-12-11)
+- API (943da45): SHA-256 bearer tokens with scopes, 503 when unconfigured; per-address and
+  per-principal rate limits; scoped idempotency bound to the request hash (409 on mismatch); 256 KiB
+  body cap; redacted errors and logs; audit log for /v1 and Telegram; Telegram secret + allowlist
+  required in every environment, update_id dedupe. Controls: kill switch, site pause, expiring
+  production authorizations, write listing and human resolution, each audited in-transaction.
+- GSC (3b3b7b8): final data only (windows end GSC_FINAL_LAG_DAYS ago), totals from the property
+  aggregate, startRow pagination with a coverage flag, CTR/position None without impressions.
+- Technical crawl: robots.txt-aware (Googlebot), sitemaps from robots.txt, same-site only, byte/URL/
+  concurrency caps. A site with no HTTP response is a collection error, not evidence (found by the
+  live smoke run below).
+- Model-call avoidance (409cece, `analysis-efficiency-v1`): no evidence -> no model call; identical
+  inputs (fingerprint over objective, mode, sites, rules, memory, evidence ids/hashes, prompt version,
+  routing) -> explicit reuse with reused_from_run_id; daily budget -> BUDGET_EXHAUSTED.
+  agent_results.cost_usd only from MODEL_PRICING_JSON (never guessed).
+- Scheduling (758a6e3): Temporal Schedules, overlap SKIP, epoch-aligned like the old bucket ids,
+  bounded catch-up, fail-closed pause with the reason in the note. Verified on a real local Temporal
+  dev server and in the Compose stack (schedules survive a Temporal restart).
+- Pools: ledger, mutation guard and outcomes share one asyncpg pool per loop.
+- P2: Index Engine read-only adapter (contract verified in index-engine main: READ_TOKEN, GET
+  /api/data/summary, evidence_schema 2) behind `index-engine-evidence-v1`. Capability registry
+  (`GET /v1/capabilities`): backlink-command-center and growthpilot-ai have no verified
+  machine-readable contract and are reported UNAVAILABLE; no endpoint is assumed. Evidence lineage
+  (migration 006: evidence_items + run_evidence).
+- P3: python:3.12.16-slim-bookworm image from the hash-locked runtime lock (pip check clean);
+  pinned pgvector/pgvector:1.0.0-pg16 and temporalio/temporal:1.10.2; Temporal on SQLite in a volume;
+  one-shot `migrate` service before api/worker/scheduler; cap_drop ALL + no-new-privileges; rotated
+  logs; API health check. The deploy's backup-ownership step needed CHOWN/DAC_OVERRIDE/FOWNER once
+  caps were dropped (caught in the smoke stack, fixed in the script).
+- Live Compose smoke (sandbox, pinned images, no secrets, READ_ONLY, automation disabled): migrate
+  applied 001-005 then `none pending`; /readyz 200 (DB + Temporal); /v1 503 without tokens; schedules
+  created paused; a portfolio run via the API with no reachable evidence finished
+  NEEDS_VERIFICATION_OR_DATA with 0 model calls (before the crawl fix: 3 failed specialist calls).
+  pg_dump -> pg_restore round trip and Temporal volume backup verified.
+- FIXTURE benchmark (scripts/benchmark_efficiency.py; local doubles, not production numbers): model
+  calls per run 5 -> 0 (no evidence), 5 -> 5 (fresh evidence, unchanged analysis), 5 -> 0 (identical
+  inputs); ledger read median 4.41 ms (new connection) -> 0.18 ms (pool), local PostgreSQL, n=200.
+- CI on GitHub (ebbe74c, run 48895353600): green with PostgreSQL service, double migration, DB tests
+  asserted not skipped, compose config, image build.
+- Not done / owner decisions: merge to main and deploy; enabling production writes; secrets found
+  in hermes-config-001 MEMORY.md (report only, untouched); GA4/Bing/backlink/GrowthPilot evidence
+  need verified contracts.
