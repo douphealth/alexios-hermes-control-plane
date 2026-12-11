@@ -37,24 +37,23 @@ printf 'Validating compose configuration...\n'
 docker compose --env-file "$ENV_FILE" config --quiet
 
 printf 'Building control-plane application images...\n'
-docker compose --env-file "$ENV_FILE" build api worker scheduler
+docker compose --env-file "$ENV_FILE" build api
+
+printf 'Starting data services...\n'
+docker compose --env-file "$ENV_FILE" up -d --wait postgres temporal
+
+printf 'Applying managed database migrations (checksummed, advisory-locked)...\n'
+docker compose --env-file "$ENV_FILE" run --rm migrate \
+  || fail "database migration failed; application services were not restarted"
 
 printf 'Starting core control-plane services...\n'
-docker compose --env-file "$ENV_FILE" up -d postgres temporal api worker
+docker compose --env-file "$ENV_FILE" up -d api worker
 
 printf 'Repairing rollback backup volume ownership...\n'
-docker compose --env-file "$ENV_FILE" run --rm --no-deps --user 0 worker \
+# One-off root step: app services drop all capabilities, so grant only what chown needs here.
+docker compose --env-file "$ENV_FILE" run --rm --no-deps --user 0 \
+  --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER worker \
   sh -c 'mkdir -p /var/lib/ahcp/backups && chown -R 10001:10001 /var/lib/ahcp/backups'
-
-printf 'Applying idempotent database migrations...\n'
-for migration in db/migrations/*.sql; do
-  [[ -f "$migration" ]] || fail "migration file missing: $migration"
-  name="$(basename "$migration")"
-  docker compose --env-file "$ENV_FILE" exec -T postgres \
-    psql -v ON_ERROR_STOP=1 -U postgres -d hermes_control_plane \
-    < "$migration" >/dev/null
-  printf '  applied %s\n' "$name"
-done
 
 printf 'Waiting for API health...\n'
 for _ in $(seq 1 45); do

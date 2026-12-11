@@ -86,3 +86,17 @@ def test_parse_sitemap_rejects_other_hosts_and_non_http() -> None:
         BASE,
     )
     assert children == [] and urls == [("https://www.example.com/a/", "")]
+
+
+async def test_unreachable_site_is_a_collection_error_not_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route", request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(refuse))
+    monkeypatch.setattr(technical_evidence, "shared_client", lambda *a, **k: client)
+    result = await technical_evidence.collect_technical_evidence([{"site": "example.com"}])
+    await client.aclose()
+    assert result["evidence"] == []
+    assert any("UNREACHABLE" in error for error in result["errors"])

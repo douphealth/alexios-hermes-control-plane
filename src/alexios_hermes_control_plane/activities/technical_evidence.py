@@ -182,6 +182,11 @@ async def collect_technical_evidence(sites: list[dict[str, str]]) -> dict[str, A
             errors.append(payload)
             continue
         probes = payload["probes"]
+        if not any(probe.get("status") for probe in probes) and not payload["robots"]["status"]:
+            # Nothing answered: from one vantage point an egress/DNS failure on our side looks the
+            # same as a site outage, so this is a collection error, never evidence of either.
+            errors.append(f"{site_id}: UNREACHABLE: no HTTP response from {base}")
+            continue
         issue_counts: dict[str, int] = {}
         for probe in probes:
             for issue in probe["issues"]:
