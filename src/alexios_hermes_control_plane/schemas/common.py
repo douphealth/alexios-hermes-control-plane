@@ -150,3 +150,6 @@ class PortfolioRunResult(StrictModel):
     status: str
     interventions: list[Intervention]
     specialist_results: list[AgentResult]
+    # Present only when a run skipped model calls (no evidence, or an identical earlier analysis).
+    reused_from_run_id: str | None = None
+    notes: list[str] = Field(default_factory=list, max_length=10)

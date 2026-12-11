@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     # Days between today and the last day with final GSC data; windows end there so the current
     # and previous windows are equally complete.
     gsc_final_lag_days: int = Field(default=3, ge=2, le=7)
+    # Reuse an earlier run's analysis when its inputs were identical (0 disables).
+    analysis_reuse_max_age_hours: int = Field(default=20, ge=0, le=168)
     gsc_max_sites_per_run: int = Field(default=12, ge=1, le=50)
 
     telegram_bot_token: str | None = None
@@ -109,6 +111,14 @@ class Settings(BaseSettings):
     index_engine_read_token: str | None = None
 
     allow_production_writes: bool = Field(default=False)
+
+    @field_validator("model_pricing_json")
+    @classmethod
+    def validate_model_pricing(cls, value: str | None) -> str | None:
+        from alexios_hermes_control_plane.services.pricing import parse_pricing
+
+        parse_pricing(value)  # fail at startup, not on the first priced call
+        return value
 
     @field_validator("app_env")
     @classmethod

@@ -92,3 +92,11 @@ class ModelRegistry:
 
     def configured_roles(self) -> set[str]:
         return set(self._targets)
+
+    def routing(self) -> dict[str, str]:
+        """Role -> adapter/model/effort, for fingerprints: a routing change invalidates reuse."""
+        out: dict[str, str] = {}
+        for role, target in self._targets.items():
+            effort = getattr(target.adapter, "reasoning_effort", None)
+            out[role] = f"{type(target.adapter).__name__}:{target.model}:{effort}"
+        return out

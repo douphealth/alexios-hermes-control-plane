@@ -1,0 +1,233 @@
+"""PortfolioOptimizationWorkflow: replay compatibility and model-call avoidance.
+
+* Replay: histories recorded from the pre-patch workflow (scripts/record_portfolio_history.py)
+  replay deterministically on the current code, so in-flight runs keep calling every model.
+* No evidence: no specialist, verifier or judge activity runs; the run says why.
+* Identical inputs: an earlier fully successful analysis is reused explicitly.
+"""
+
+import json
+import uuid
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import asyncpg  # type: ignore[import-untyped]
+import portfolio_fakes as fakes
+import pytest
+from temporal_fakes import intervention
+from temporalio.client import WorkflowHistory
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
+
+from alexios_hermes_control_plane.activities.ledger import ledger_prepare_analysis
+from alexios_hermes_control_plane.config import get_settings
+from alexios_hermes_control_plane.services.fingerprint import analysis_fingerprint
+from alexios_hermes_control_plane.workflows.portfolio import PortfolioOptimizationWorkflow
+
+FIXTURES = Path(__file__).parent / "fixtures"
+MODEL_ACTIVITIES = ("run_specialist", "run_verifier", "run_judge")
+
+
+@pytest.mark.parametrize("fixture", sorted(p.name for p in FIXTURES.glob("portfolio_v1_*.json")))
+async def test_legacy_histories_replay_on_current_code(fixture: str) -> None:
+    history = WorkflowHistory.from_json(
+        "portfolio-legacy", (FIXTURES / fixture).read_text(encoding="utf-8")
+    )
+    replayer = Replayer(
+        workflows=[PortfolioOptimizationWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+    )
+    await replayer.replay_workflow(history)
+
+
+async def run(**scenario: Any) -> dict[str, Any]:
+    fakes.reset(**scenario)
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        Worker(
+            env.client,
+            task_queue="p",
+            workflows=[PortfolioOptimizationWorkflow],
+            activities=fakes.ACTIVITIES,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
+    ):
+        result: dict[str, Any] = await env.client.execute_workflow(
+            "PortfolioOptimizationWorkflow",
+            {"request": {"objective": "grow organic revenue", "mode": "READ_ONLY"}},
+            id=f"portfolio-{uuid.uuid4()}",
+            task_queue="p",
+        )
+    return result
+
+
+def model_calls() -> list[str]:
+    return [c for c in fakes.CALLS if c.split(":")[0] in MODEL_ACTIVITIES]
+
+
+async def test_no_evidence_calls_no_model() -> None:
+    result = await run(evidence=[])
+    assert model_calls() == []
+    assert "ledger_prepare_analysis" not in fakes.CALLS
+    assert result["status"] == "NEEDS_VERIFICATION_OR_DATA"
+    assert result["interventions"] == []
+    assert result["notes"][0].startswith("NO_EVIDENCE")
+    assert "ledger_complete_run:NEEDS_VERIFICATION_OR_DATA" in fakes.CALLS
+
+
+async def test_fresh_inputs_run_the_full_analysis() -> None:
+    result = await run()
+    assert "ledger_prepare_analysis" in fakes.CALLS
+    assert "run_judge" in fakes.CALLS and "run_verifier" in fakes.CALLS
+    assert any(c.startswith("run_specialist:") for c in fakes.CALLS)
+    assert result["status"] == "DONE"
+    assert "reused_from_run_id" not in result and "notes" not in result
+
+
+async def test_identical_inputs_reuse_prior_analysis_explicitly() -> None:
+    first = await run()
+    prior = {"run_id": "portfolio-earlier", "result": first}
+    result = await run(reuse=prior)
+    assert model_calls() == []
+    assert result["reused_from_run_id"] == "portfolio-earlier"
+    assert result["notes"][0].startswith("REUSED_ANALYSIS")
+    assert result["interventions"] == first["interventions"]
+    assert result["run_id"] != "portfolio-earlier"
+
+
+def _context(**overrides: Any) -> dict[str, Any]:
+    context: dict[str, Any] = {
+        "sites": [{"key": "gearuptofit", "url": "https://gearuptofit.com"}],
+        "operating_rules": ["rule"],
+        "feedback_memory": [],
+        "outcome_memory": [],
+        "evidence_note": "note",
+        "evidence": [dict(item) for item in fakes.EVIDENCE],
+        "recent_runs": [{"run_id": "x"}],
+    }
+    context.update(overrides)
+    return context
+
+
+def _fp(context: dict[str, Any], **kw: Any) -> str:
+    args: dict[str, Any] = {
+        "objective": "grow",
+        "mode": "READ_ONLY",
+        "context": context,
+        "prompt_version": "v1",
+        "routing": {"judge": "a:b:c"},
+    }
+    args.update(kw)
+    return analysis_fingerprint(**args)
+
+
+def test_fingerprint_ignores_timestamps_and_history_but_not_inputs() -> None:
+    base = _fp(_context())
+    moved = _context(recent_runs=[])
+    moved["evidence"][0]["observed_at"] = "2027-01-01T00:00:00+00:00"
+    assert _fp(moved) == base
+    changed = _context()
+    changed["evidence"][0]["payload_hash"] = "different"
+    assert _fp(changed) != base
+    assert _fp(_context(), routing={"judge": "a:other:c"}) != base
+    assert _fp(_context(), mode="STAGING") != base
+    assert _fp(_context(), prompt_version="v2") != base
+    assert _fp(_context(evidence_note="connector error")) != base
+
+
+async def _insert_run(
+    pool: asyncpg.Pool, run_id: str, fingerprint: str, result: dict[str, Any], age_hours: int = 1
+) -> None:
+    await pool.execute(
+        "INSERT INTO runs(run_id, objective, mode, status, result_json, input_fingerprint,"
+        " completed_at) VALUES($1,'grow','READ_ONLY',$2,$3::jsonb,$4,"
+        " now() - make_interval(hours => $5))",
+        run_id,
+        result["status"],
+        json.dumps(result),
+        fingerprint,
+        age_hours,
+    )
+
+
+def _agent(status: str = "SUCCESS") -> dict[str, Any]:
+    return {
+        "status": status,
+        "summary": "s",
+        "agent": "strategist",
+        "model": "m",
+        "prompt_version": "p",
+    }
+
+
+async def test_prepare_analysis_reuses_only_clean_recent_originals(
+    database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    get_settings.cache_clear()
+    context = _context()
+    await database.execute(
+        "INSERT INTO runs(run_id, objective, mode, status) "
+        "VALUES('now','grow','READ_ONLY','RUNNING')"
+    )
+    first = await ledger_prepare_analysis("now", "grow", "READ_ONLY", context)
+    fingerprint = first["fingerprint"]
+    assert first["result"] is None
+    stored = await database.fetchval("SELECT input_fingerprint FROM runs WHERE run_id='now'")
+    assert stored == fingerprint
+
+    good = {"status": "DONE", "interventions": [intervention()], "specialist_results": [_agent()]}
+    await _insert_run(database, "stale", fingerprint, good, age_hours=48)
+    await _insert_run(
+        database, "degraded", fingerprint, {**good, "specialist_results": [_agent("FAILED")]}
+    )
+    await _insert_run(database, "copy", fingerprint, {**good, "reused_from_run_id": "x"})
+    assert (await ledger_prepare_analysis("now", "grow", "READ_ONLY", context))["result"] is None
+
+    await _insert_run(database, "clean", fingerprint, good, age_hours=2)
+    match = await ledger_prepare_analysis("now", "grow", "READ_ONLY", context)
+    assert match["reused_from_run_id"] == "clean"
+
+    monkeypatch.setenv("ANALYSIS_REUSE_MAX_AGE_HOURS", "0")
+    get_settings.cache_clear()
+    assert (await ledger_prepare_analysis("now", "grow", "READ_ONLY", context))["result"] is None
+
+
+def test_pricing_is_never_guessed() -> None:
+    from decimal import Decimal
+
+    from alexios_hermes_control_plane.services.pricing import cost_usd, parse_pricing
+
+    pricing = parse_pricing('{"m": {"input_per_mtok": 1.25, "output_per_mtok": 10}}')
+    assert cost_usd("m", 1000, 200, pricing) == Decimal("0.003250")
+    assert cost_usd("unpriced", 1000, 200, pricing) is None
+    assert cost_usd("m", None, 200, pricing) is None
+    for bad in (
+        '["m"]',
+        '{"m": {"input_per_mtok": 1}}',
+        '{"m": {"input_per_mtok": -1, "output_per_mtok": 1}}',
+    ):
+        with pytest.raises(ValueError):
+            parse_pricing(bad)
+
+
+async def test_agent_cost_recorded_only_when_priced(
+    database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from alexios_hermes_control_plane.activities.ledger import ledger_record_agent_result
+
+    monkeypatch.setenv(
+        "MODEL_PRICING_JSON", '{"priced": {"input_per_mtok": 2, "output_per_mtok": 8}}'
+    )
+    get_settings.cache_clear()
+    await database.execute(
+        "INSERT INTO runs(run_id, objective, mode, status) VALUES('r','grow','READ_ONLY','RUNNING')"
+    )
+    base = {**_agent(), "input_tokens": 500_000, "output_tokens": 100_000}
+    await ledger_record_agent_result("r", {**base, "model": "priced"})
+    await ledger_record_agent_result("r", {**base, "model": "unpriced"})
+    rows = await database.fetch("SELECT model, cost_usd FROM agent_results ORDER BY id")
+    assert [(r["model"], r["cost_usd"]) for r in rows] == [
+        ("priced", Decimal("1.800000")),
+        ("unpriced", None),
+    ]

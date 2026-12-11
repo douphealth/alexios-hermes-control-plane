@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
@@ -43,8 +44,8 @@ class Ledger:
             """
             INSERT INTO agent_results(
                 run_id, agent, model, prompt_version, provider_request_id,
-                latency_ms, input_tokens, output_tokens, total_tokens, result_json
-            ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
+                latency_ms, input_tokens, output_tokens, total_tokens, result_json, cost_usd
+            ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
             """,
             run_id,
             str(result.get("agent", "unknown")),
@@ -56,6 +57,7 @@ class Ledger:
             _int_or_none(result.get("output_tokens")),
             _int_or_none(result.get("total_tokens")),
             json.dumps(result),
+            _decimal_or_none(result.get("cost_usd")),
         )
 
     async def complete_run(self, run_id: str, status: str, result: dict[str, Any]) -> None:
@@ -99,6 +101,48 @@ class Ledger:
             prefix,
         )
         return row["run_id"] if row else None
+
+    async def set_fingerprint(self, run_id: str, fingerprint: str) -> None:
+        await self.connect()
+        assert self._pool is not None
+        await self._pool.execute(
+            "UPDATE runs SET input_fingerprint=$2 WHERE run_id=$1", run_id, fingerprint
+        )
+
+    async def reusable_run(
+        self, fingerprint: str, exclude_run_id: str, max_age_hours: int
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Latest completed run that saw identical inputs, if every agent in it succeeded."""
+        await self.connect()
+        assert self._pool is not None
+        rows = await self._pool.fetch(
+            """
+            SELECT run_id, result_json
+            FROM runs
+            WHERE input_fingerprint = $1
+              AND run_id <> $2
+              AND status IN ('DONE', 'NEEDS_VERIFICATION_OR_DATA')
+              AND result_json IS NOT NULL
+              AND completed_at > now() - make_interval(hours => $3)
+            ORDER BY completed_at DESC
+            LIMIT 3
+            """,
+            fingerprint,
+            exclude_run_id,
+            max_age_hours,
+        )
+        for row in rows:
+            result = row["result_json"]
+            result = result if isinstance(result, dict) else json.loads(result)
+            if result.get("reused_from_run_id"):
+                continue  # reuse only original analyses, never a copy of a copy
+            agents = result.get("specialist_results") or []
+            if not agents:
+                continue
+            if any(str(item.get("status")) != "SUCCESS" for item in agents):
+                continue
+            return str(row["run_id"]), result
+        return None
 
     async def recent_runs(self, limit: int) -> list[dict[str, Any]]:
         """Recent completed runs for context injection. Only objective + chosen
@@ -172,3 +216,12 @@ def _int_or_none(value: object) -> int | None:
 
 def _str_or_none(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _decimal_or_none(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return None

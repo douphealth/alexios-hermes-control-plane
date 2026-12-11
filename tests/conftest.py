@@ -24,6 +24,7 @@ _TABLES = (
     "api_idempotency",
     "api_audit_log",
     "autonomous_mutations",
+    "runs",
 )
 
 

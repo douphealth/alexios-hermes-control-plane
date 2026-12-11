@@ -13,6 +13,7 @@ from alexios_hermes_control_plane.activities.implementation import run_implement
 from alexios_hermes_control_plane.activities.ledger import (
     ledger_complete_run,
     ledger_create_run,
+    ledger_prepare_analysis,
     ledger_recent_feedback,
     ledger_recent_runs,
     ledger_record_agent_result,
@@ -85,6 +86,7 @@ async def main() -> None:
             ledger_create_run,
             ledger_record_agent_result,
             ledger_complete_run,
+            ledger_prepare_analysis,
             ledger_recent_runs,
             ledger_recent_feedback,
             ledger_record_feedback,

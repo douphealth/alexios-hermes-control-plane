@@ -5,6 +5,7 @@ from typing import Any, cast
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ActivityError
 
 with workflow.unsafe.imports_passed_through():
     from alexios_hermes_control_plane.activities.agents import (
@@ -20,6 +21,7 @@ with workflow.unsafe.imports_passed_through():
     from alexios_hermes_control_plane.activities.ledger import (
         ledger_complete_run,
         ledger_create_run,
+        ledger_prepare_analysis,
         ledger_recent_feedback,
         ledger_recent_runs,
         ledger_record_agent_result,
@@ -38,11 +40,16 @@ with workflow.unsafe.imports_passed_through():
     )
     from alexios_hermes_control_plane.schemas.common import (
         AgentResult,
+        Intervention,
         JudgeOutput,
         PortfolioRunRequest,
         PortfolioRunResult,
         PortfolioWorkflowInput,
     )
+
+
+# Replay marker: runs started before this patch keep calling every model unconditionally.
+_ANALYSIS_EFFICIENCY = "analysis-efficiency-v1"
 
 
 def _failed_specialist_payload(role: str, exc: BaseException) -> dict[str, Any]:
@@ -73,6 +80,7 @@ class PortfolioOptimizationWorkflow:
         run_id = workflow.info().workflow_id
         agent_timeout = timedelta(minutes=5)
         retry = RetryPolicy(maximum_attempts=2)
+        efficient = workflow.patched(_ANALYSIS_EFFICIENCY)
 
         await workflow.execute_activity(
             ledger_create_run,
@@ -83,6 +91,10 @@ class PortfolioOptimizationWorkflow:
 
         try:
             context = await self._build_context(request)
+            if efficient:
+                shortcut = await self._analysis_shortcut(run_id, request, context)
+                if shortcut is not None:
+                    return await self._finish(workflow_input, shortcut, retry)
             history = await self._load_history()
 
             specialist_payloads = await self._run_specialists(
@@ -140,21 +152,7 @@ class PortfolioOptimizationWorkflow:
                 interventions=judge_output.interventions,
                 specialist_results=specialist_results,
             )
-            payload = run_result.model_dump(mode="json")
-            await workflow.execute_activity(
-                ledger_complete_run,
-                args=[run_id, status, payload],
-                start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=retry,
-            )
-            if workflow_input.notification_chat_id is not None:
-                await workflow.execute_activity(
-                    notify_telegram,
-                    args=[workflow_input.notification_chat_id, _telegram_summary(run_result)],
-                    start_to_close_timeout=timedelta(seconds=30),
-                    retry_policy=RetryPolicy(maximum_attempts=3),
-                )
-            return payload
+            return await self._finish(workflow_input, run_result, retry)
         except Exception as exc:
             failure = {"run_id": run_id, "status": "FAILED", "error": str(exc)[:2000]}
             await workflow.execute_activity(
@@ -174,6 +172,85 @@ class PortfolioOptimizationWorkflow:
                     retry_policy=RetryPolicy(maximum_attempts=3),
                 )
             raise
+
+    async def _finish(
+        self,
+        workflow_input: PortfolioWorkflowInput,
+        run_result: PortfolioRunResult,
+        retry: RetryPolicy,
+    ) -> dict[str, Any]:
+        payload = run_result.model_dump(mode="json", exclude_none=False)
+        if run_result.reused_from_run_id is None:
+            payload.pop("reused_from_run_id", None)
+        if not run_result.notes:
+            payload.pop("notes", None)
+        await workflow.execute_activity(
+            ledger_complete_run,
+            args=[run_result.run_id, run_result.status, payload],
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=retry,
+        )
+        if workflow_input.notification_chat_id is not None:
+            await workflow.execute_activity(
+                notify_telegram,
+                args=[workflow_input.notification_chat_id, _telegram_summary(run_result)],
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=RetryPolicy(maximum_attempts=3),
+            )
+        return payload
+
+    async def _analysis_shortcut(
+        self, run_id: str, request: PortfolioRunRequest, context: dict[str, Any]
+    ) -> PortfolioRunResult | None:
+        """Skip model calls that cannot change the answer; every skip is recorded on the run.
+
+        - No evidence at all: specialists would have nothing citable, and the grounding gate would
+          reject every intervention, so no model is called.
+        - Inputs identical to a recent fully successful run: that analysis is reused and the run
+          records reused_from_run_id. A failed lookup falls through to a fresh analysis.
+        """
+        if not context.get("evidence"):
+            return PortfolioRunResult(
+                run_id=run_id,
+                mode=request.mode,
+                status="NEEDS_VERIFICATION_OR_DATA",
+                interventions=[],
+                specialist_results=[],
+                notes=[
+                    "NO_EVIDENCE: specialists, verifier and judge were not called. "
+                    + str(context.get("evidence_note", ""))[:1500]
+                ],
+            )
+        try:
+            prepared = cast(
+                dict[str, Any],
+                await workflow.execute_activity(
+                    ledger_prepare_analysis,
+                    args=[run_id, request.objective, request.mode.value, context],
+                    start_to_close_timeout=timedelta(seconds=30),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                ),
+            )
+        except ActivityError:
+            return None
+        prior = prepared.get("result")
+        source = prepared.get("reused_from_run_id")
+        if not isinstance(prior, dict) or not source:
+            return None
+        return PortfolioRunResult(
+            run_id=run_id,
+            mode=request.mode,
+            status=str(prior.get("status", "NEEDS_VERIFICATION_OR_DATA")),
+            interventions=[Intervention.model_validate(i) for i in prior.get("interventions", [])],
+            specialist_results=[
+                AgentResult.model_validate(i) for i in prior.get("specialist_results", [])
+            ],
+            reused_from_run_id=str(source),
+            notes=[
+                f"REUSED_ANALYSIS: model inputs identical to run {source} "
+                f"(fingerprint {str(prepared.get('fingerprint', ''))[:16]}); no model calls."
+            ],
+        )
 
     async def _build_context(self, request: PortfolioRunRequest) -> dict[str, Any]:
         config = await workflow.execute_activity(
@@ -342,6 +419,7 @@ def _telegram_summary(result: "PortfolioRunResult") -> str:
         f"Mode: {result.mode.value}",
         f"Status: {result.status}",
     ]
+    lines.extend(result.notes[:3])
     if not result.interventions:
         lines.append("No intervention cleared the deterministic evidence/verification gate.")
     for item in result.interventions:
