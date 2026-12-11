@@ -1,7 +1,8 @@
 from time import monotonic
-from typing import TypeVar
+from typing import TypeVar, cast
 
 from openai import AsyncOpenAI
+from openai.types.shared_params import Reasoning, ReasoningEffort
 from pydantic import BaseModel
 
 from .base import Invocation, ModelAdapter
@@ -38,7 +39,7 @@ class OpenAIResponsesAdapter[T: BaseModel](ModelAdapter[T]):
             instructions=system,
             input=user,
             text_format=response_model,
-            reasoning={"effort": self.reasoning_effort},  # type: ignore[arg-type]
+            reasoning=Reasoning(effort=cast(ReasoningEffort, self.reasoning_effort)),
             store=False,
             prompt_cache_key=prompt_cache_key,
         )
