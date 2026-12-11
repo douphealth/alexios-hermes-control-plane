@@ -1,6 +1,8 @@
 """Outcome measurement never turns missing Search Console data into zeros (outcomes.py)."""
 
+import contextlib
 import json
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -119,12 +121,17 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def metrics(*_a: Any) -> Any:
         return state["metrics"]
 
-    async def connect(_url: str) -> _FakeConnection:
-        return state["conn"]
+    class _FakePool:
+        @contextlib.asynccontextmanager
+        async def acquire(self) -> AsyncIterator[_FakeConnection]:
+            yield state["conn"]
+
+    async def pool() -> _FakePool:
+        return _FakePool()
 
     monkeypatch.setattr(outcomes, "_days_reported", days)
     monkeypatch.setattr(outcomes, "_url_metrics", metrics)
-    monkeypatch.setattr(outcomes.asyncpg, "connect", connect)
+    monkeypatch.setattr(outcomes.db, "pool", pool)
     return state
 
 

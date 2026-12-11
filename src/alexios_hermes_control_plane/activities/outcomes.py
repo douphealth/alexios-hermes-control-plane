@@ -5,12 +5,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-import asyncpg  # type: ignore[import-untyped]
 import httpx
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
 from temporalio import activity
 
+from alexios_hermes_control_plane import db
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.prompts.portfolio_context import load_portfolio_sites
 from alexios_hermes_control_plane.schemas.execution import MutationReceipt, WordPressMutation
@@ -241,11 +241,9 @@ async def record_autonomous_mutation(
     receipt_payload: dict[str, Any],
     baseline: dict[str, Any],
 ) -> None:
-    settings = get_settings()
     mutation = WordPressMutation.model_validate(mutation_payload)
     receipt = MutationReceipt.model_validate(receipt_payload)
-    connection = await asyncpg.connect(settings.database_url)
-    try:
+    async with (await db.pool()).acquire() as connection:
         await connection.execute(
             """
             INSERT INTO autonomous_mutations(
@@ -274,15 +272,11 @@ async def record_autonomous_mutation(
             json.dumps(baseline),
             receipt.rolled_back,
         )
-    finally:
-        await connection.close()
 
 
 @activity.defn
 async def list_due_measurements(limit: int = 50) -> list[dict[str, Any]]:
-    settings = get_settings()
-    connection = await asyncpg.connect(settings.database_url)
-    try:
+    async with (await db.pool()).acquire() as connection:
         rows = await connection.fetch(
             """
             WITH windows(window_days) AS (VALUES (7), (14), (28))
@@ -303,8 +297,6 @@ async def list_due_measurements(limit: int = 50) -> list[dict[str, Any]]:
             limit,
         )
         return [dict(row) for row in rows]
-    finally:
-        await connection.close()
 
 
 @activity.defn
@@ -352,8 +344,7 @@ async def measure_and_record_outcome(item: dict[str, Any]) -> dict[str, Any]:
     delta = _outcome_delta(metrics, baseline_metrics)
     status = window["status"]
 
-    connection = await asyncpg.connect(settings.database_url)
-    try:
+    async with (await db.pool()).acquire() as connection:
         await connection.execute(
             """
             INSERT INTO autonomous_measurements(
@@ -381,8 +372,6 @@ async def measure_and_record_outcome(item: dict[str, Any]) -> dict[str, Any]:
             str(baseline.get("status") or STATUS_INCOMPLETE),
             days,
         )
-    finally:
-        await connection.close()
     return {
         "mutation_id": str(item["mutation_id"]),
         "site_id": site_id,
@@ -399,9 +388,7 @@ async def measure_and_record_outcome(item: dict[str, Any]) -> dict[str, Any]:
 
 @activity.defn
 async def recent_outcome_memory(limit: int = 30) -> list[dict[str, Any]]:
-    settings = get_settings()
-    connection = await asyncpg.connect(settings.database_url)
-    try:
+    async with (await db.pool()).acquire() as connection:
         rows = await connection.fetch(
             """
             SELECT m.site_id, m.target_url, m.mutation_type, x.window_days, x.delta_json,
@@ -414,5 +401,3 @@ async def recent_outcome_memory(limit: int = 30) -> list[dict[str, Any]]:
             limit,
         )
         return [dict(row) for row in rows]
-    finally:
-        await connection.close()
