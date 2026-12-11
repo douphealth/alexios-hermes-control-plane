@@ -80,6 +80,8 @@ read-only workflow.
 7. There is no hidden model routing or silent fallback.
 8. Provider secrets and Google service-account credentials are host configuration and must never be committed.
 9. UNGROUNDED or UNVERIFIED findings cannot become interventions even if the verifier is unavailable.
+10. `WORDPRESS_PAUSED_SITES` (site_ids or hostnames) hands a site's posts to another engine: its
+    interventions are skipped (`SITE_EDITS_PAUSED`) and `wordpress_apply_mutation` refuses to write there.
 
 ## GSC evidence configuration
 

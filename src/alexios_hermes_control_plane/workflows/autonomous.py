@@ -103,6 +103,17 @@ class AutonomousGrowthWorkflow:
                         ),
                     )
                     site_id = str(resolved["site_id"])
+                    # WORDPRESS_PAUSED_SITES: another engine owns this site's posts for now.
+                    # patched(): running workflows replay as is.
+                    if workflow.patched("skip-paused-site") and resolved.get("paused"):
+                        execution_skips.append(
+                            {
+                                "target": intervention.target,
+                                "reason": "SITE_EDITS_PAUSED",
+                                "site_id": site_id,
+                            }
+                        )
+                        continue
                     if site_mutations.get(site_id, 0) >= max_mutations_per_site:
                         execution_skips.append(
                             {

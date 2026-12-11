@@ -158,6 +158,8 @@ async def wordpress_apply_mutation(
     if mutation.site_id != snapshot.site_id or mutation.post_id != snapshot.post_id:
         raise ValueError("Mutation target does not match the captured snapshot")
     _write_allowed(mutation)
+    if settings.site_paused(mutation.site_id, mutation.target_url):
+        raise PermissionError(f"Edits to {mutation.site_id} are paused (WORDPRESS_PAUSED_SITES)")
     if mode == "READ_ONLY":
         raise PermissionError("READ_ONLY mode cannot mutate WordPress")
     if mode == "PRODUCTION_APPROVED" and not settings.allow_production_writes:

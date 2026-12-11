@@ -1,7 +1,17 @@
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _site_key(value: str) -> str:
+    """A site_id, hostname or URL as one comparable key: lowercase host without "www."."""
+    text = value.strip().lower()
+    if "://" in text:
+        text = urlparse(text).hostname or ""
+    text = text.split("/", 1)[0]
+    return text[4:] if text.startswith("www.") else text
 
 
 class Settings(BaseSettings):
@@ -66,6 +76,9 @@ class Settings(BaseSettings):
     wordpress_allow_title_updates: bool = True
     wordpress_allow_status_changes: bool = False
     wordpress_backup_dir: str = "/var/lib/ahcp/backups"
+    # Sites whose posts Hermes must not edit for now (another engine owns them): site_ids or public
+    # hostnames, comma-separated. Checked when a target is resolved and again before every write.
+    wordpress_paused_sites: str = ""
 
     allow_production_writes: bool = Field(default=False)
 
@@ -85,6 +98,15 @@ class Settings(BaseSettings):
     @property
     def allowed_telegram_users(self) -> set[int]:
         return {int(v.strip()) for v in self.telegram_allowed_user_ids.split(",") if v.strip()}
+
+    @property
+    def paused_sites(self) -> set[str]:
+        return {_site_key(v) for v in self.wordpress_paused_sites.split(",") if _site_key(v)}
+
+    def site_paused(self, site_id: str, url_or_host: str = "") -> bool:
+        """True when WORDPRESS_PAUSED_SITES names the site by its site_id or its hostname."""
+        paused = self.paused_sites
+        return bool(paused) and bool({_site_key(site_id), _site_key(url_or_host)} & paused)
 
     @property
     def is_production(self) -> bool:
