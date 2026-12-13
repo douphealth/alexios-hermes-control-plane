@@ -50,14 +50,17 @@ def _t90(df: int) -> float:
     return _T90[max(eligible)] if eligible else 2.353
 
 
-def interval(values: list[float]) -> dict[str, Any]:
+def interval(values: list[float], *, lower_is_better: bool = False) -> dict[str, Any]:
     n = len(values)
     if n < MIN_N:
         return {"n": n, "verdict": "INSUFFICIENT_DATA", "mean": None, "low": None, "high": None}
     mean = statistics.fmean(values)
     half = _t90(n - 1) * statistics.stdev(values) / math.sqrt(n)
     low, high = mean - half, mean + half
-    verdict = "IMPROVED" if low > 0 else "WORSENED" if high < 0 else "INCONCLUSIVE"
+    if lower_is_better:
+        verdict = "IMPROVED" if high < 0 else "WORSENED" if low > 0 else "INCONCLUSIVE"
+    else:
+        verdict = "IMPROVED" if low > 0 else "WORSENED" if high < 0 else "INCONCLUSIVE"
     return {
         "n": n,
         "verdict": verdict,
@@ -82,13 +85,13 @@ async def report() -> dict[str, Any]:
         """
         SELECT m.mutation_type, m.site_id, x.window_days, x.clicks, x.baseline_clicks,
                x.ctr, x.baseline_ctr, x.position, x.baseline_position,
-               (SELECT o.code FROM opportunities o
-                 WHERE lower(o.site_id) = lower(m.site_id)
-                   AND rtrim(lower(o.target), '/') = rtrim(lower(m.target_url), '/')
-                 ORDER BY o.updated_at DESC LIMIT 1) AS code
+               o.code AS code
         FROM autonomous_measurements x
         JOIN autonomous_mutations m ON m.mutation_id = x.mutation_id
-        WHERE x.status = 'OK' AND x.baseline_status = 'OK' AND NOT m.rolled_back
+        LEFT JOIN opportunity_mutations link ON link.mutation_id = m.mutation_id
+        LEFT JOIN opportunities o ON o.opportunity_id = link.opportunity_id
+        WHERE x.status = 'OK' AND x.baseline_status = 'OK'
+          AND m.status = 'VALIDATED' AND NOT m.rolled_back
         """
     )
     groups: dict[tuple[str, str, int], dict[str, list[float]]] = {}
@@ -102,9 +105,15 @@ async def report() -> dict[str, Any]:
                 (dimension, str(key), int(row["window_days"])),
                 {"clicks": [], "ctr_pp": [], "position": []},
             )
-            bucket["clicks"].append(float(row["clicks"]) - float(row["baseline_clicks"]))
-            bucket["ctr_pp"].append(100 * (float(row["ctr"]) - float(row["baseline_ctr"])))
-            bucket["position"].append(float(row["position"]) - float(row["baseline_position"]))
+            for metric, before, after, scale in (
+                ("clicks", "baseline_clicks", "clicks", 1),
+                ("ctr_pp", "baseline_ctr", "ctr", 100),
+                ("position", "baseline_position", "position", 1),
+            ):
+                if row[before] is not None and row[after] is not None:
+                    delta = scale * (float(row[after]) - float(row[before]))
+                    if math.isfinite(delta):
+                        bucket[metric].append(delta)
     impact = [
         {
             "dimension": dimension,
@@ -113,7 +122,7 @@ async def report() -> dict[str, Any]:
             "click_change": interval(values["clicks"]),
             "ctr_change_pp": interval(values["ctr_pp"]),
             # Negative position change is better (closer to the top).
-            "position_change": interval(values["position"]),
+            "position_change": interval(values["position"], lower_is_better=True),
         }
         for (dimension, key, window), values in sorted(groups.items())
     ]
@@ -128,8 +137,8 @@ async def report() -> dict[str, Any]:
 async def advance_from_outcomes() -> dict[str, int]:
     """Move authorized opportunities along from recorded mutations and measurements.
 
-    AUTHORIZED -> EXECUTING when a mutation on the same site and URL was applied after the
-    authorization; EXECUTING -> VALIDATED -> MEASURING when that mutation validated, or REJECTED
+    AUTHORIZED -> EXECUTING only for an explicitly linked mutation applied after the authorization;
+    EXECUTING -> VALIDATED -> MEASURING when that mutation validated, or REJECTED
     when it was rolled back; MEASURING -> LEARNED once its 28-day window is measured (status OK),
     with the acceptance outcome in the event note. Opportunities without a matching mutation stay.
     """
@@ -146,15 +155,12 @@ async def advance_from_outcomes() -> dict[str, int]:
                 SELECT min(e.at) AS at FROM opportunity_events e
                 WHERE e.opportunity_id = o.opportunity_id AND e.to_state = 'AUTHORIZED'
             ) a ON a.at IS NOT NULL
-            JOIN LATERAL (
-                SELECT * FROM autonomous_mutations mm
-                WHERE lower(mm.site_id) = lower(o.site_id)
-                  AND rtrim(lower(mm.target_url), '/') = rtrim(lower(o.target), '/')
-                  AND mm.applied_at >= a.at
-                ORDER BY mm.applied_at DESC LIMIT 1
-            ) m ON true
+            JOIN opportunity_mutations link ON link.opportunity_id = o.opportunity_id
+            JOIN autonomous_mutations m ON m.mutation_id = link.mutation_id
+              AND m.applied_at >= a.at
             LEFT JOIN autonomous_measurements x
               ON x.mutation_id = m.mutation_id AND x.window_days = 28 AND x.status = 'OK'
+              AND x.baseline_status = 'OK'
             WHERE o.state IN ('AUTHORIZED', 'EXECUTING', 'VALIDATED', 'MEASURING')
             FOR UPDATE OF o
             """
@@ -198,7 +204,13 @@ async def advance_from_outcomes() -> dict[str, int]:
                 await step(oid, state, ["MEASURING"], f"mutation {mutation} validated")
                 moved["measuring"] += 1
                 state = "MEASURING"
-            if state == "MEASURING" and row["clicks"] is not None:
+            if (
+                state == "MEASURING"
+                and not row["rolled_back"]
+                and row["status"] == "VALIDATED"
+                and row["clicks"] is not None
+                and row["baseline_clicks"] is not None
+            ):
                 result = {
                     "clicks": [row["baseline_clicks"], row["clicks"]],
                     "ctr": [row["baseline_ctr"], row["ctr"]],

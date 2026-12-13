@@ -70,7 +70,13 @@ class AutonomousGrowthWorkflow:
         workflow_id = workflow.info().workflow_id
         writes_v2 = workflow.patched(_WRITES_V2)
 
-        analysis_request = PortfolioRunRequest(objective=objective, mode=RunMode.READ_ONLY)
+        current_analysis = workflow.patched("production-current-evidence-v1")
+        analysis_mode = (
+            RunMode.PRODUCTION_APPROVED
+            if current_analysis and requested_mode == RunMode.PRODUCTION_APPROVED
+            else RunMode.READ_ONLY
+        )
+        analysis_request = PortfolioRunRequest(objective=objective, mode=analysis_mode)
         analysis_input = PortfolioWorkflowInput(request=analysis_request, notification_chat_id=None)
         analysis_payload = await workflow.execute_child_workflow(
             PortfolioOptimizationWorkflow.run,
@@ -123,6 +129,15 @@ class AutonomousGrowthWorkflow:
 
         if analysis.status == "DONE":
             for intervention in analysis.interventions[:max_interventions]:
+                if (
+                    current_analysis
+                    and requested_mode == RunMode.PRODUCTION_APPROVED
+                    and analysis.reused_from_run_id is not None
+                ):
+                    execution_skips.append(
+                        {"target": intervention.target, "reason": "HISTORICAL_ANALYSIS_NOT_EXECUTABLE"}
+                    )
+                    continue
                 if (
                     writes_v2
                     and requested_mode == RunMode.PRODUCTION_APPROVED

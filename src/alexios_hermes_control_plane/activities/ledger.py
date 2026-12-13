@@ -94,7 +94,8 @@ async def ledger_prepare_analysis(
     detection = await _record_opportunities(list(context.get("evidence", [])))
     match = None
     note = None
-    if settings.analysis_reuse_max_age_hours > 0:
+    # A production analysis must be grounded in its current evidence; reuse is advisory only.
+    if mode != "PRODUCTION_APPROVED" and settings.analysis_reuse_max_age_hours > 0:
         match = await ledger.reusable_run(
             fingerprint, run_id, settings.analysis_reuse_max_age_hours
         )
@@ -103,12 +104,25 @@ async def ledger_prepare_analysis(
                 f"REUSED_ANALYSIS: model inputs identical to run {match[0]} "
                 f"(fingerprint {fingerprint[:16]}); no model calls."
             )
-    if match is None and settings.analysis_materiality_max_age_hours > 0:
+    if (
+        mode != "PRODUCTION_APPROVED"
+        and match is None
+        and settings.analysis_materiality_max_age_hours > 0
+    ):
         near = await ledger.immaterial_match(
             material, run_id, settings.analysis_materiality_max_age_hours
         )
         if near:
-            match = (near[0], near[1])
+            historical = dict(near[1])
+            historical["interventions"] = [
+                {
+                    **item,
+                    "production_eligible": False,
+                    "grounding": [*item.get("grounding", []), "HISTORICAL_ANALYSIS_REUSE"],
+                }
+                for item in historical.get("interventions", [])
+            ]
+            match = (near[0], historical)
             note = (
                 f"REUSED_ANALYSIS: evidence changed only immaterially since run {near[0]} "
                 "(totals and top-5 pages/queries within 20% or the absolute floors, positions "

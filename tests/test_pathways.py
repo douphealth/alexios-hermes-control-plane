@@ -214,3 +214,40 @@ async def test_an_opportunity_without_cited_evidence_is_never_verified(database:
     await opportunities.record_detected([bare], set())
     (row,) = await opportunities.listing(None, 5)
     assert row["state"] == "DISCOVERED"
+
+
+async def test_recurrence_preserves_original_incident(database: None) -> None:
+    connection_pool = await pool()
+    await connection_pool.execute(
+        "INSERT INTO evidence_items(evidence_id, source, site_id, kind, summary, payload) "
+        "VALUES('ev_x.test_technical_health', 'live_http_probe', 'x.test', "
+        "'technical_health', 't', '{}')"
+    )
+    found, covered = pathways.detect([_technical()])
+    original = found[0]["opportunity_id"]
+    await opportunities.record_detected(found[:1], covered)
+    await opportunities.record_detected([], covered)
+    assert (await opportunities.get(original))["state"] == "SUPERSEDED"
+    await opportunities.record_detected(found[:1], covered)
+    rows = await opportunities.listing(None, 10)
+    assert {row["state"] for row in rows} == {"SUPERSEDED", "PRIORITIZED"}
+    assert len({row["opportunity_id"] for row in rows}) == 2
+
+
+async def test_authorized_evidence_snapshot_is_not_overwritten(database: None) -> None:
+    connection_pool = await pool()
+    await connection_pool.execute(
+        "INSERT INTO evidence_items(evidence_id, source, site_id, kind, summary, payload) "
+        "VALUES('ev_x.test_technical_health', 'live_http_probe', 'x.test', "
+        "'technical_health', 't', '{}')"
+    )
+    found, covered = pathways.detect([_technical()])
+    item = found[0]
+    oid = item["opportunity_id"]
+    await opportunities.record_detected([item], covered)
+    await opportunities.decide(oid, "AUTHORIZED", "owner", "verified")
+    await opportunities.record_detected([{**item, "evidence_ids": ["new-unverified"]}], covered)
+    row = await opportunities.get(oid)
+    assert row is not None
+    assert row["state"] == "AUTHORIZED"
+    assert row["evidence_ids"] == item["evidence_ids"]

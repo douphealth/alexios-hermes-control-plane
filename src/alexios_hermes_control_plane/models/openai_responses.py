@@ -20,6 +20,7 @@ class OpenAIResponsesAdapter[T: BaseModel](ModelAdapter[T]):
         base_url: str = "https://api.openai.com/v1",
         reasoning_effort: str = "medium",
         timeout: float = 180.0,
+        max_tokens: int = 32000,
     ) -> None:
         # Retries are explicit and bounded by the Temporal retry policy, and each one passes
         # through the inference gateway's budget reservation: none hidden inside the SDK.
@@ -28,6 +29,7 @@ class OpenAIResponsesAdapter[T: BaseModel](ModelAdapter[T]):
         )
         self.base_url = base_url
         self.timeout = timeout
+        self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
 
     async def invoke_structured(
@@ -47,6 +49,7 @@ class OpenAIResponsesAdapter[T: BaseModel](ModelAdapter[T]):
             text_format=response_model,
             reasoning=Reasoning(effort=cast(ReasoningEffort, self.reasoning_effort)),
             store=False,
+            max_output_tokens=self.max_tokens,
             prompt_cache_key=prompt_cache_key,
         )
         parsed = response.output_parsed

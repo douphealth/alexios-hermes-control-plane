@@ -240,6 +240,15 @@ class PortfolioOptimizationWorkflow:
                 ),
             )
         except ActivityError:
+            if workflow.patched("analysis-preparation-fail-closed-v1"):
+                return PortfolioRunResult(
+                    run_id=run_id,
+                    mode=request.mode,
+                    status="NEEDS_VERIFICATION_OR_DATA",
+                    interventions=[],
+                    specialist_results=[],
+                    notes=["ANALYSIS_PREPARATION_FAILED: evidence and budget not verified."],
+                )
             return None
         prior = prepared.get("result")
         source = prepared.get("reused_from_run_id")

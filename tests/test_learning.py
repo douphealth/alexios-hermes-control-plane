@@ -10,6 +10,7 @@ def test_interval_needs_enough_data_and_a_one_sided_interval() -> None:
     assert learning.interval([1, 2, 3])["verdict"] == "INSUFFICIENT_DATA"
     assert learning.interval([5, 6, 7, 5, 6])["verdict"] == "IMPROVED"
     assert learning.interval([-5, -6, -7, -5, -6])["verdict"] == "WORSENED"
+    assert learning.interval([-5, -6, -7, -5, -6], lower_is_better=True)["verdict"] == "IMPROVED"
     noisy = learning.interval([10, -12, 8, -9, 1])
     assert noisy["verdict"] == "INCONCLUSIVE" and noisy["low"] < 0 < noisy["high"]
 
@@ -75,6 +76,12 @@ async def test_lifecycle_follows_real_mutations_and_measurements(database: None)
     async with connection_pool.acquire() as connection:
         await _mutation(connection, "m-a", "https://x.test/a")
         await _mutation(connection, "m-b", "https://x.test/b/", rolled_back=True)
+        # An unrelated same-URL mutation must not advance any mission.
+        await _mutation(connection, "m-c", "https://x.test/c/")
+        await connection.executemany(
+            "INSERT INTO opportunity_mutations(opportunity_id, mutation_id) VALUES($1,$2)",
+            [(good, "m-a"), (reverted, "m-b")],
+        )
     moved = await learning.advance_from_outcomes()
     assert moved == {"executing": 2, "measuring": 1, "rejected": 1, "learned": 0}
     async with connection_pool.acquire() as connection:
@@ -115,3 +122,17 @@ async def test_report_separates_execution_from_impact(database: None) -> None:
     clicks = by_dim[("intervention", "TITLE", 28)]["click_change"]
     assert clicks["n"] == 5 and clicks["verdict"] == "IMPROVED" and clicks["mean"] == 10.0
     assert by_dim[("opportunity_code", "UNLINKED", 28)]["click_change"]["n"] == 5
+
+
+async def test_report_handles_null_ctr_and_position(database: None) -> None:
+    async with (await pool()).acquire() as connection:
+        await _mutation(connection, "m-null", "https://x.test/null/")
+        await _measure(connection, "m-null", 28, 12)
+        await connection.execute(
+            "UPDATE autonomous_measurements SET ctr=NULL, position=NULL WHERE mutation_id='m-null'"
+        )
+    result = await learning.report()
+    assert result["impact"]
+    assert all(row["ctr_change_pp"]["n"] == 0 for row in result["impact"])
+    assert all(row["position_change"]["n"] == 0 for row in result["impact"])
+    assert all(row["click_change"]["n"] == 1 for row in result["impact"])

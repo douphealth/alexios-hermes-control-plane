@@ -524,3 +524,21 @@ async def test_status_and_learning_need_auth_and_report_ledger_records(
     assert learning_body["impact"] == [] and "no matched control" in learning_body["method"]
     capabilities = (await api.get("/v1/capabilities", headers=auth(READER))).json()
     assert capabilities["verified_status"] == "/v1/integrations/health"
+
+
+async def test_opportunity_detail_not_limited_to_first_500(api: httpx.AsyncClient) -> None:
+    connection_pool = await db.pool()
+    await _seed_opportunity(connection_pool)
+    await connection_pool.execute(
+        """
+        INSERT INTO opportunities(opportunity_id, pathway, code, site_id, target, title, state,
+            impact, uncertainty, risk, reversibility, time_to_signal_days, cost, priority)
+        SELECT 'high-' || i, 'RECOVERY', 'SITEMAP_ERROR', 'gearuptofit.com',
+               'https://gearuptofit.com/' || i, 'High priority', 'PRIORITIZED',
+               8, 0.2, 0.2, 0.9, 7, 0.1, 10
+        FROM generate_series(1, 501) i
+        """
+    )
+    response = await api.get("/v1/opportunities/opp-1", headers=auth(READER))
+    assert response.status_code == 200
+    assert response.json()["opportunity_id"] == "opp-1"

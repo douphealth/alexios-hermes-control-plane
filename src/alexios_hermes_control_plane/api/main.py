@@ -499,12 +499,10 @@ async def list_opportunities(
 async def get_opportunity(
     opportunity_id: str = Path(min_length=3, max_length=128), principal: Principal = RUNS_READ
 ) -> dict[str, Any]:
-    rows = [
-        o for o in await opportunities.listing(None, 500) if o["opportunity_id"] == opportunity_id
-    ]
-    if not rows:
+    row = await opportunities.get(opportunity_id)
+    if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "opportunity not found")
-    return {**rows[0], "history": await opportunities.history(opportunity_id)}
+    return {**row, "history": await opportunities.history(opportunity_id)}
 
 
 @app.post("/v1/opportunities/{opportunity_id}/decision")
