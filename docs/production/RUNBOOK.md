@@ -26,10 +26,19 @@ on every `up`. App containers run as uid 10001 and the PostgreSQL-backed Tempora
 non-root users, all with `no-new-privileges` and every Linux capability dropped. Logs are rotated json-file logs
 (10 MB x 5 per service).
 
-## 2. Configuration (.env)
+## 2. Configuration (.env, .env.worker, .env.api)
 
-Never commit `.env`. Only set what you use; a missing credential disables only its integration
-(check `GET /v1/capabilities`).
+Never commit any env file. Only set what you use; a missing credential disables only its
+integration (`GET /v1/integrations/health` shows what a real probe verified).
+
+**Credential isolation.** `.env` is loaded by every service; `.env.worker` only by the worker and
+scheduler; `.env.api` only by the API. Put WordPress application passwords
+(`WORDPRESS_*_SITES_JSON`), model keys (`OPENAI_API_KEY`, `GLM_*`, `DEEPSEEK_API_KEY`),
+`AXIOM_CC_TOKEN`, `INDEX_ENGINE_READ_TOKEN` and `COORDINATION_TOKEN` in `.env.worker`;
+`API_TOKENS_JSON` and `TELEGRAM_WEBHOOK_SECRET` in `.env.api`. Check (names only, never values):
+`python3 scripts/check_credential_isolation.py . --strict`. Deploy scripts run it and refuse with
+`STRICT_CREDENTIAL_ISOLATION=1`. The API process then cannot read a WordPress password or a model
+key even if it is compromised.
 
 | Variable | Purpose |
 |---|---|
@@ -79,6 +88,7 @@ start. The first deploy of this topology over the SQLite server is a cutover: se
 curl -fsS http://127.0.0.1:8080/readyz                    # {"status":"ready","database":true,"temporal":true}
 curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/capabilities
 curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/console/summary
+docker compose run --rm scheduler ahcp-probe-integrations   # real read-only probe of every integration
 docker compose run --rm temporal-admin temporal schedule list
 docker compose exec -T temporal wget -qO- http://127.0.0.1:7243/api/v1/cluster-info  # "persistenceStore":"postgres12"
 docker compose logs --since 10m scheduler | grep 'schedule ensured'

@@ -7,11 +7,18 @@
 # The one-shots are idempotent and re-run on every `up`. TEMPORAL_DB_PASSWORD is required.
 # The previous SQLite dev server is kept as `temporal-legacy` behind the `legacy-temporal` profile,
 # only to drain in-flight workflows (docs/production/RUNBOOK.md, "Temporal cutover").
+# Credential isolation: `.env` holds settings every service may see (DATABASE_URL, TEMPORAL_*,
+# budgets, flags). Integration secrets go in `.env.worker` (worker + scheduler only: WordPress
+# application passwords, model keys, AXIOM_CC_TOKEN, INDEX_ENGINE_READ_TOKEN, COORDINATION_TOKEN)
+# and API-only secrets in `.env.api` (API_TOKENS_JSON, TELEGRAM_WEBHOOK_SECRET).
+# scripts/check_credential_isolation.py lists (names only) any secret in the wrong file.
 x-app: &app
   image: ahcp:${AHCP_IMAGE_TAG:-local}
   build: .
   env_file:
     - path: .env
+      required: false
+    - path: .env.worker
       required: false
   security_opt:
     - no-new-privileges:true
@@ -211,6 +218,9 @@ services:
 
   migrate:
     <<: *app
+    env_file:
+      - path: .env
+        required: false
     command: ["ahcp-migrate"]
     depends_on:
       postgres:
@@ -219,6 +229,11 @@ services:
 
   api:
     <<: *app
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.api
+        required: false
     depends_on:
       temporal:
         condition: service_healthy
@@ -279,6 +294,14 @@ services:
 
   scheduler:
     <<: *app
+    # Integration probes (services/integration_probes.py) read GSC with the same credential.
+    volumes:
+      - type: bind
+        source: ${GSC_SERVICE_ACCOUNT_HOST_FILE:-./secrets/gsc-service-account.json}
+        target: /run/secrets/gsc-service-account.json
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       temporal:
         condition: service_healthy

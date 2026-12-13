@@ -21,6 +21,12 @@ set +a
 [[ -n "${TEMPORAL_DB_PASSWORD:-}" ]] \
   || fail "TEMPORAL_DB_PASSWORD is required in $ENV_FILE (Temporal's PostgreSQL role; RUNBOOK section 2)"
 
+# Credential isolation (names only): STRICT_CREDENTIAL_ISOLATION=1 refuses to deploy when a
+# worker secret would reach the API process or the reverse (RUNBOOK, "Credential isolation").
+python3 scripts/check_credential_isolation.py "$(dirname "$ENV_FILE")" \
+  ${STRICT_CREDENTIAL_ISOLATION:+--strict} \
+  || fail "credential isolation check failed; move the listed secrets"
+
 MODE="${AUTONOMOUS_GROWTH_MODE:-READ_ONLY}"
 ENABLED="${AUTONOMOUS_GROWTH_ENABLED:-false}"
 
