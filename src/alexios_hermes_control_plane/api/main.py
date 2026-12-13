@@ -39,7 +39,9 @@ from alexios_hermes_control_plane.services import (
     controls,
     inference,
     integration_health,
+    learning,
     opportunities,
+    system_status,
 )
 from alexios_hermes_control_plane.services.capabilities import capabilities
 from alexios_hermes_control_plane.services.ledger import Ledger
@@ -334,8 +336,16 @@ async def resolve_write(
 
 @app.get("/v1/capabilities")
 async def list_capabilities(principal: Principal = RUNS_READ) -> dict[str, Any]:
-    """Integrations this deployment can reach, each with its verified contract or the reason not."""
-    return {"capabilities": capabilities(get_settings())}
+    """Integration contracts and whether this process holds their configuration.
+
+    With credential isolation the API process holds no integration secrets, so `configured` here
+    describes the API process only; /v1/integrations/health reports what a real probe verified
+    from the worker side."""
+    return {
+        "capabilities": capabilities(get_settings()),
+        "scope": "configuration visible to the API process",
+        "verified_status": "/v1/integrations/health",
+    }
 
 
 @app.get("/v1/console/summary")
@@ -518,6 +528,19 @@ async def decide_opportunity(
 @app.get("/v1/integrations/health")
 async def get_integration_health(principal: Principal = RUNS_READ) -> dict[str, Any]:
     return {"integrations": await integration_health.snapshot()}
+
+
+@app.get("/v1/system/status")
+async def get_system_status(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    """What is running now and what happened last, from ledger rows only."""
+    return await system_status.snapshot(get_settings())
+
+
+@app.get("/v1/learning")
+async def get_learning(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    """Execution success and measured impact by intervention, site and opportunity code, with
+    90% intervals and the method's limits (no matched control yet)."""
+    return await learning.report()
 
 
 async def _claim_telegram_update(update_id: int, update: dict[str, Any]) -> bool:

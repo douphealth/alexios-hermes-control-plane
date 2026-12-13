@@ -173,6 +173,7 @@ async function run(viewport) {
       await contains(page, '#health', 'NOT_CONFIGURED', 'FAILED', 'VERIFIED', 'last verified never');
       await contains(page, '#spend', 'of 5.0 USD limit', '13200', 'of 200000 limit', '3 made, 3 avoided, 1 refused, 1 failed');
       await contains(page, '#verified', '7-day window', '+16.7%');
+      await contains(page, '#running', 'Last finished run', 'Runs in the last 24 h', 'Autonomy');
       await contains(page, '#kill-state', 'OFF');
       await contains(page, '#kill-switch', 'Production writes: disabled');
       const approvals = await page.locator('#approvals li.approval').count();
@@ -295,6 +296,7 @@ async function run(viewport) {
       await contains(page, `${title} [data-window="28"]`, 'Not measured yet.');
       await contains(page, '#windows article[data-mutation="am-fx-content"] [data-window="7"]', 'NO_PAGE_DATA');
       await contains(page, '#inference', 'Calls made', '3', 'Calls refused');
+      await contains(page, '#learning', 'Execution (did the change land and hold?)', 'Method:', 'no matched control');
       await contains(page, '#runs', '[fixture] Audit revenue pages', 'No interventions recorded.');
       await page.locator('#runs button:has-text("Show run record")').first().click();
       await contains(page, '#runs', 'READ_ONLY', 'DONE');

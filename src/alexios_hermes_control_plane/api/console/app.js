@@ -325,10 +325,12 @@
     button.disabled = true;
     if (announceDone) announce('Refreshing…');
     try {
-      const [summary, opportunities, writes] = await Promise.allSettled([
+      const [summary, opportunities, writes, status, learning] = await Promise.allSettled([
         api('GET', '/v1/console/summary'),
         api('GET', `/v1/opportunities?limit=${OPPORTUNITY_LIMIT}`),
         has(CONTROLS_READ) ? api('GET', '/v1/writes?limit=200') : Promise.resolve(null),
+        api('GET', '/v1/system/status'),
+        api('GET', '/v1/learning'),
       ]);
       if (!state.session) return;
       if (summary.status === 'rejected') {
@@ -340,6 +342,10 @@
       state.opportunitiesError = opportunities.status === 'rejected' ? opportunities.reason.message : null;
       state.writes = writes.status === 'fulfilled' && writes.value ? writes.value.writes : null;
       state.writesError = writes.status === 'rejected' ? writes.reason.message : null;
+      state.status = status.status === 'fulfilled' ? status.value : null;
+      state.statusError = status.status === 'rejected' ? status.reason.message : null;
+      state.learning = learning.status === 'fulfilled' ? learning.value : null;
+      state.learningError = learning.status === 'rejected' ? learning.reason.message : null;
       render();
       if (state.detailId) await openDetail(state.detailId, false);
       if (announceDone) announce(`Refreshed. Data as of ${fmtTime(state.summary.generated_at)}.`);
@@ -358,6 +364,7 @@
     generated.textContent = fmtTime(s.generated_at);
     generated.setAttribute('datetime', s.generated_at);
     renderBlockers(s);
+    renderRunning();
     renderKillSwitch(s);
     renderSpend(s);
     renderApprovals(s);
@@ -368,6 +375,60 @@
     renderOpportunities();
     renderExecution(s);
     renderResults(s);
+    renderLearning();
+  }
+
+  function renderRunning() {
+    const st = state.status;
+    if (!st) {
+      fill('running', h('p', { class: 'note' }, `Could not load the system status: ${state.statusError || 'no response'}.`));
+      return;
+    }
+    const busy = st.running_analyses.length + st.model_calls_in_flight.length + st.writes_in_flight.length;
+    fill('running',
+      busy === 0 ? muted('Nothing is running.') : null,
+      st.running_analyses.length ? h('h4', null, 'Analyses') : null,
+      st.running_analyses.length ? list(st.running_analyses, (r) => [h('code', null, r.run_id), ` · ${r.phase} · started `, timeEl(r.created_at)], '') : null,
+      st.model_calls_in_flight.length ? h('h4', null, 'Model calls in flight') : null,
+      st.model_calls_in_flight.length ? list(st.model_calls_in_flight, (c) => [`${c.role} (${c.tier}) on ${c.provider || 'unknown provider'} since `, timeEl(c.created_at)], '') : null,
+      st.writes_in_flight.length ? h('h4', null, 'Writes in flight') : null,
+      st.writes_in_flight.length ? list(st.writes_in_flight, (w) => [badge(w.state, 'warn'), ' ', h('span', { class: 'wrap' }, w.target_url), ` · ${w.field} · ${w.mode} · since `, timeEl(w.updated_at)], '') : null,
+      dl([
+        ['Last finished run', st.latest_run ? [h('code', null, st.latest_run.run_id), ` ${st.latest_run.status} `, timeEl(st.latest_run.completed_at)] : missing('none recorded')],
+        ['Last failed run', st.latest_failure ? [h('code', null, st.latest_failure.run_id), ' ', timeEl(st.latest_failure.completed_at)] : 'none recorded'],
+        ['Runs in the last 24 h', Object.keys(st.runs_24h).length ? Object.entries(st.runs_24h).map(([k, v]) => `${k} ${v}`).join(', ') : 'none'],
+        ['Autonomy', `${st.autonomous_enabled ? 'enabled' : 'disabled'} · mode ${st.autonomous_mode} · production writes ${st.production_writes_enabled ? 'allowed' : 'off'}`],
+      ]));
+  }
+
+  function interval(v) {
+    if (!v || v.verdict === 'INSUFFICIENT_DATA') return missing(`n=${v ? v.n : 0}, too few to judge`);
+    return `${num(v.mean, 1)} [${num(v.low, 1)}, ${num(v.high, 1)}] (n=${v.n})`;
+  }
+
+  function renderLearning() {
+    const l = state.learning;
+    if (!l) {
+      fill('learning', h('p', { class: 'note' }, `Could not load learning: ${state.learningError || 'no response'}.`));
+      return;
+    }
+    const verdictKind = { IMPROVED: 'ok', WORSENED: 'bad', INCONCLUSIVE: 'neutral', INSUFFICIENT_DATA: 'neutral' };
+    fill('learning',
+      l.execution.length === 0 ? muted('No executed change is recorded yet.') : h('table', { class: 'rtable' },
+        h('caption', null, 'Execution (did the change land and hold?)'),
+        h('thead', null, h('tr', null, ['Intervention', 'Site', 'Changes', 'Validated', 'Rolled back'].map((c) => h('th', { scope: 'col' }, c)))),
+        h('tbody', null, l.execution.map((e) => h('tr', null, rowHead('Intervention', e.mutation_type), td('Site', e.site_id),
+          td('Changes', String(e.mutations)), td('Validated', String(e.validated)), td('Rolled back', String(e.rolled_back)))))),
+      l.impact.length === 0
+        ? muted(`Not measured yet: impact needs complete 7/14/28-day windows (at least ${l.min_n} per group for an interval).`)
+        : h('table', { class: 'rtable' },
+          h('caption', null, 'Impact (clicks vs the same-length baseline, 90% interval)'),
+          h('thead', null, h('tr', null, ['Group', 'Window', 'Click change', 'CTR change (pp)', 'Verdict'].map((c) => h('th', { scope: 'col' }, c)))),
+          h('tbody', null, l.impact.map((i) => h('tr', null,
+            rowHead('Group', `${i.dimension}: ${i.group}`), td('Window', `${i.window_days} d`),
+            td('Click change', interval(i.click_change)), td('CTR change (pp)', interval(i.ctr_change_pp)),
+            td('Verdict', badge(i.click_change.verdict, verdictKind[i.click_change.verdict])))))),
+      h('p', { class: 'note' }, `Method: ${l.method}.`));
   }
 
   // ---- Shared action forms ---------------------------------------------------------------

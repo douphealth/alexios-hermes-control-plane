@@ -511,3 +511,16 @@ async def test_opportunity_decisions_follow_the_lifecycle(api: httpx.AsyncClient
     assert [h["to_state"] for h in detail.json()["history"]] == ["AUTHORIZED"]
     missing = await api.post("/v1/opportunities/nope/decision", json=body, headers=auth())
     assert missing.status_code == 404
+
+
+async def test_status_and_learning_need_auth_and_report_ledger_records(
+    api: httpx.AsyncClient,
+) -> None:
+    for path in ("/v1/system/status", "/v1/learning"):
+        assert (await api.get(path)).status_code == 401
+    status_body = (await api.get("/v1/system/status", headers=auth(READER))).json()
+    assert status_body["running_analyses"] == [] and status_body["latest_run"] is None
+    learning_body = (await api.get("/v1/learning", headers=auth(READER))).json()
+    assert learning_body["impact"] == [] and "no matched control" in learning_body["method"]
+    capabilities = (await api.get("/v1/capabilities", headers=auth(READER))).json()
+    assert capabilities["verified_status"] == "/v1/integrations/health"
