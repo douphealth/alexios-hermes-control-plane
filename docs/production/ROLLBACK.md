@@ -13,8 +13,9 @@ curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" -H 'content-type: application
 docker compose --env-file .env up -d scheduler   # both schedules are paused with the reason
 ```
 
-Or pause directly in Temporal: `temporal schedule toggle --pause --schedule-id autonomous-growth
---reason rollback --address localhost:7233` (inside the temporal container).
+Or pause directly in Temporal: `docker compose run --rm temporal-admin temporal schedule toggle
+--pause --schedule-id autonomous-growth --reason rollback` (the server image has no CLI;
+`temporal-admin` is the admin-tools image, profile `tools`).
 
 ## 2. Application rollback (image)
 
@@ -29,15 +30,16 @@ Workflow compatibility:
   (`write-reservations-v2`, `analysis-efficiency-v1`, `index-engine-evidence-v1`). New code replays
   histories from old code (tested with recorded histories in `tests/fixtures`).
 - Old code cannot replay histories that **new** code started with a marker. Before rolling the
-  worker back past a marker, let in-flight runs finish or terminate them:
-  `temporal workflow list --query 'ExecutionStatus="Running"'`, then
-  `temporal workflow terminate --workflow-id <id> --reason rollback`.
+  worker back past a marker, let in-flight runs finish or terminate them: list them with
+  `docker compose exec -T worker python - < scripts/temporal_drain_check.py`, then
+  `docker compose run --rm temporal-admin temporal workflow terminate --workflow-id <id> --reason rollback`.
 - Writes that were mid-flight show up as `WRITING`/`AMBIGUOUS` in `GET /v1/writes`; reconcile
   them by reading WordPress (RUNBOOK section 5) before re-enabling automation.
 
 Rolling back to a release that predates the Temporal Schedules scheduler also needs the schedules
 removed, or both mechanisms would start cycles:
-`temporal schedule delete --schedule-id autonomous-growth` and `... autonomous-measurement`.
+`docker compose run --rm temporal-admin temporal schedule delete --schedule-id autonomous-growth`
+and `... autonomous-measurement`.
 
 ## 3. Schema
 
@@ -68,4 +70,51 @@ hand, then `POST /v1/writes/{mutation_id}/resolve` with `ROLLED_BACK`.
 |---|---|
 | Pinned images | Set the previous tag in `docker-compose.yml` (git revert) and `up -d` |
 | Durable Temporal (SQLite volume) | Reverting to in-memory `start-dev` loses all histories and schedules on restart: drain first |
+| Temporal on PostgreSQL (`temporalio/server`) | Section 6: drain, then the previous compose file brings back the SQLite server |
 | `migrate` service | Older compose files apply migrations through `/docker-entrypoint-initdb.d` only on an empty volume; keep `ahcp-migrate` for existing databases |
+
+## 6. Temporal cutover (PostgreSQL → SQLite)
+
+Rolling back RUNBOOK section 8 follows the same rule as the cutover: **histories are not migrated
+between persistence stores**, so the PostgreSQL server is drained and the SQLite server takes
+over again with its volume `temporal_data` as the cutover left it (written since then only by
+`temporal-legacy`, if leftovers were finished there). Its schedules are still paused; the previous
+release's scheduler rewrites them to the configured state, because the pause note no longer matches
+its config digest.
+
+If the new server never ran a workflow (the schema job or the server failed during the cutover),
+skip straight to "Switch back". Otherwise drain it first:
+
+```bash
+# .env: AUTONOMOUS_GROWTH_ENABLED=false
+docker compose stop scheduler
+for s in autonomous-growth autonomous-measurement; do
+  docker compose run --rm temporal-admin temporal schedule toggle --pause --schedule-id "$s" \
+    --reason rollback
+done
+# Repeat until RESULT: DRAINED (exit 0); terminate deliberately what cannot finish (section 2).
+docker compose exec -T worker python - --require-paused-schedules < scripts/temporal_drain_check.py
+docker compose exec -T postgres pg_dump -U postgres -Fc temporal > temporal-rollback-$(date +%F).dump
+docker compose exec -T postgres pg_dump -U postgres -Fc temporal_visibility > temporal-visibility-rollback-$(date +%F).dump
+```
+
+Switch back:
+
+```bash
+# Nothing else may mount temporal_data when the previous release's `temporal` starts.
+docker compose --profile legacy-temporal rm -sf worker-legacy temporal-legacy
+docker compose stop scheduler api worker temporal
+git checkout <previous-release>
+docker compose --env-file .env up -d --wait --remove-orphans postgres temporal   # SQLite dev server
+docker compose --env-file .env up -d api worker
+# Restore AUTONOMOUS_GROWTH_ENABLED in .env, then:
+docker compose --env-file .env up -d scheduler
+docker compose logs scheduler | grep 'schedule ensured'            # action=updated paused=false
+docker compose exec -T temporal temporal schedule list --address localhost:7233
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+Workflows that ran on PostgreSQL stay readable only there. The databases `temporal` and
+`temporal_visibility` and the role `temporal` are left in place and are reused by a later cutover
+attempt; to remove them for good, with the server stopped: `DROP DATABASE temporal;
+DROP DATABASE temporal_visibility; DROP ROLE temporal;` (as `postgres`).
