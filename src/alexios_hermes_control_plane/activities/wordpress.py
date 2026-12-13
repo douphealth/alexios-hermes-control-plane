@@ -657,13 +657,14 @@ async def _restore_field(
     mode: RunMode,
     backup: WordPressSnapshot,
     field: str,
-    expected_current: str,
+    current: dict[str, str],
 ) -> str:
-    """Write `field` back to the backup value only while it still holds `expected_current`
-    (compare-and-set when the site supports it), then verify with an independent read."""
+    """Write `field` back to the backup value only while the post still holds `current` (both
+    fields: WordPress rewrites every column on update, so an unpinned field could be reverted),
+    compare-and-set when the site supports it, then verify with an independent read."""
     previous = backup.title_raw if field == "title" else backup.content_raw
     headers = (
-        precondition(**{field: sha256_text(expected_current)})
+        precondition(**{name: sha256_text(value) for name, value in current.items()})
         if await conditional_support(site, mode) is None
         else {}
     )
@@ -697,13 +698,16 @@ async def wordpress_rollback_reserved(
     field = write_safety.mutation_field(mutation)
     previous = backup.title_raw if field == "title" else backup.content_raw
     site = _credentials(mutation.site_id, run_mode)
-    current = _raw_field(await _read_item(site, run_mode, backup.post_type, backup.post_id), field)
+    item = await _read_item(site, run_mode, backup.post_type, backup.post_id)
+    both = {name: _raw_field(item, name) for name in ("title", "content")}
+    current = both[field]
     if current == previous:
         state, detail = "ROLLED_BACK", "already holds the previous value (verified by read)"
     elif current != mutation.value:
         state, detail = "ROLLBACK_CONFLICT", "post changed after the write; not overwritten"
     else:
-        state = await _restore_field(site, run_mode, backup, field, mutation.value)
+        pinned = {name: value for name, value in both.items() if value is not None}
+        state = await _restore_field(site, run_mode, backup, field, pinned)
         detail = (
             "restored the changed field; verified by an independent read"
             if state == "ROLLED_BACK"
@@ -740,7 +744,8 @@ async def wordpress_rollback_mutation(receipt_payload: dict[str, Any]) -> dict[s
         state, detail = "ROLLBACK_CONFLICT", "title and content both changed; not overwritten"
     else:
         name = changed[0]
-        state = await _restore_field(site, mode, backup, name, str(current[name]))
+        pinned = {key: value for key, value in current.items() if value is not None}
+        state = await _restore_field(site, mode, backup, name, pinned)
         detail = f"restored {name} only; verified by an independent read"
     return receipt.model_copy(
         update={"status": state, "rolled_back": state == "ROLLED_BACK", "detail": detail}

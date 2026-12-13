@@ -41,6 +41,7 @@ jobs:
           python -m pip install --no-deps -e .
           python -m pip check
       - run: ruff check .
+      - run: ruff format --check .
       - run: mypy src
       - name: Migrations apply cleanly and re-run as a no-op
         env:

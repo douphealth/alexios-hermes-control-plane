@@ -27,12 +27,15 @@ async def main(module_file: str, mode: str, validation: str, out: str) -> None:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     temporal_fakes.reset(validate=validation)
-    async with await WorkflowEnvironment.start_time_skipping() as env, Worker(
-        env.client,
-        task_queue="replay",
-        workflows=[module.AutonomousGrowthWorkflow, temporal_fakes.FakePortfolioWorkflow],
-        activities=temporal_fakes.ACTIVITIES,
-        workflow_runner=UnsandboxedWorkflowRunner(),
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        Worker(
+            env.client,
+            task_queue="replay",
+            workflows=[module.AutonomousGrowthWorkflow, temporal_fakes.FakePortfolioWorkflow],
+            activities=temporal_fakes.ACTIVITIES,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
     ):
         workflow_id = "autonomous-legacy"  # replay tests rebuild child ids from it
         handle = await env.client.start_workflow(

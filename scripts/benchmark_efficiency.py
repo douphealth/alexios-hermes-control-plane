@@ -46,12 +46,15 @@ def _load(path: str) -> Any:
 
 async def model_calls(workflow_cls: Any, **scenario: Any) -> int:
     fakes.reset(**scenario)
-    async with await WorkflowEnvironment.start_time_skipping() as env, Worker(
-        env.client,
-        task_queue="bench",
-        workflows=[workflow_cls],
-        activities=fakes.ACTIVITIES,
-        workflow_runner=UnsandboxedWorkflowRunner(),
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        Worker(
+            env.client,
+            task_queue="bench",
+            workflows=[workflow_cls],
+            activities=fakes.ACTIVITIES,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
     ):
         await env.client.execute_workflow(
             "PortfolioOptimizationWorkflow",
@@ -112,12 +115,15 @@ async def main(legacy_file: str) -> None:
 
 async def _first_result() -> dict[str, Any]:
     fakes.reset()
-    async with await WorkflowEnvironment.start_time_skipping() as env, Worker(
-        env.client,
-        task_queue="bench",
-        workflows=[PortfolioOptimizationWorkflow],
-        activities=fakes.ACTIVITIES,
-        workflow_runner=UnsandboxedWorkflowRunner(),
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        Worker(
+            env.client,
+            task_queue="bench",
+            workflows=[PortfolioOptimizationWorkflow],
+            activities=fakes.ACTIVITIES,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
     ):
         result: dict[str, Any] = await env.client.execute_workflow(
             "PortfolioOptimizationWorkflow",
