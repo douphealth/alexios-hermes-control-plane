@@ -27,7 +27,8 @@ AHCP_IMAGE_TAG=<previous-sha> docker compose --env-file .env up -d --no-build ap
 
 Workflow compatibility:
 - Each workflow change on this branch is behind a `workflow.patched` marker
-  (`write-reservations-v2`, `analysis-efficiency-v1`, `index-engine-evidence-v1`). New code replays
+  (`write-reservations-v2`, `analysis-efficiency-v1`, `index-engine-evidence-v1`,
+  `skip-paused-site`, `ace-exports-evidence-v1`). New code replays
   histories from old code (tested with recorded histories in `tests/fixtures`).
 - Old code cannot replay histories that **new** code started with a marker. Before rolling the
   worker back past a marker, let in-flight runs finish or terminate them: list them with
@@ -41,10 +42,17 @@ removed, or both mechanisms would start cycles:
 `docker compose run --rm temporal-admin temporal schedule delete --schedule-id autonomous-growth`
 and `... autonomous-measurement`.
 
+Feature flags that turn a part off without a rollback (`.env`, then `up -d worker scheduler`):
+`ACE_EXPORTS_ENABLED=false` (GA4/Bing export evidence and its detectors), `INDEX_ENGINE_URL=` (empty),
+`AUTONOMOUS_GROWTH_ENABLED=false`, `ALLOW_PRODUCTION_WRITES=false` (the default). The opportunity
+detectors and outcome learning only record rows; they never write to WordPress.
+
 ## 3. Schema
 
 Migrations are additive (new tables, columns and indexes); older code ignores them, so an image
-rollback does not need a schema rollback. There are no down migrations. Never edit an applied
+rollback does not need a schema rollback. Recent additions: `009_inference_gateway` (inference
+attempts, cache, budgets), `010_health_and_opportunities` (integration health, opportunities and
+their events), `011_console_sessions` (console sessions; dropping its rows only signs everyone out). There are no down migrations. Never edit an applied
 migration (`ahcp-migrate` refuses to run). To undo data, restore a dump:
 
 ```bash
@@ -71,6 +79,8 @@ hand, then `POST /v1/writes/{mutation_id}/resolve` with `ROLLED_BACK`.
 | Pinned images | Set the previous tag in `docker-compose.yml` (git revert) and `up -d` |
 | Durable Temporal (SQLite volume) | Reverting to in-memory `start-dev` loses all histories and schedules on restart: drain first |
 | Temporal on PostgreSQL (`temporalio/server`) | Section 6: drain, then the previous compose file brings back the SQLite server |
+| Credential split (`.env.worker`, `.env.api`) | Move the variables back into `.env`; older compose files read only `.env` |
+| Image security layer (`apt-get upgrade` in the Dockerfile) | Revert the layer and rebuild; it changes only Debian package versions |
 | `migrate` service | Older compose files apply migrations through `/docker-entrypoint-initdb.d` only on an empty volume; keep `ahcp-migrate` for existing databases |
 
 ## 6. Temporal cutover (PostgreSQL → SQLite)

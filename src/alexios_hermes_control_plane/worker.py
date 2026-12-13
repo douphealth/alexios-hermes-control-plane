@@ -1,4 +1,7 @@
 import asyncio
+import logging
+import signal
+from datetime import timedelta
 
 from temporalio.client import Client
 from temporalio.worker import Worker
@@ -57,6 +60,8 @@ from alexios_hermes_control_plane.workflows.autonomous import AutonomousGrowthWo
 from alexios_hermes_control_plane.workflows.measurement import OutcomeMeasurementWorkflow
 from alexios_hermes_control_plane.workflows.portfolio import PortfolioOptimizationWorkflow
 
+logger = logging.getLogger(__name__)
+
 
 async def main() -> None:
     settings = get_settings()
@@ -111,11 +116,36 @@ async def main() -> None:
             list_unresolved_writes,
         ],
         max_concurrent_activities=settings.max_concurrent_activities,
+        graceful_shutdown_timeout=timedelta(seconds=settings.worker_shutdown_grace_seconds),
     )
-    await worker.run()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    await run_until_stopped(worker, stop)
+
+
+async def run_until_stopped(worker: Worker, stop: asyncio.Event) -> None:
+    """Run the worker until `stop` is set, then drain: stop polling, give in-flight activities the
+    configured grace period to finish and report, and only then return.
+
+    Without this the container's SIGTERM is ignored (the process is PID 1 with no handler) and the
+    runtime kills it, so every in-flight activity, including a model call already paid for, is
+    retried only after its start-to-close timeout.
+    """
+    running = asyncio.create_task(worker.run())
+    stopping = asyncio.create_task(stop.wait())
+    done, _ = await asyncio.wait({running, stopping}, return_when=asyncio.FIRST_COMPLETED)
+    if stopping in done:
+        logger.info("stop requested: draining in-flight activities")
+        await worker.shutdown()
+    else:
+        stopping.cancel()
+    await running  # re-raises a fatal worker error
 
 
 def run() -> None:
+    logging.basicConfig(level=get_settings().log_level.upper())
     asyncio.run(main())
 
 

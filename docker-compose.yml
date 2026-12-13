@@ -275,6 +275,9 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    # SIGTERM drains in-flight activities for WORKER_SHUTDOWN_GRACE_SECONDS (default 60) before
+    # exit; the runtime must wait longer than that before it kills the process.
+    stop_grace_period: 90s
     command: ["ahcp-worker"]
 
   # Drain-only worker for the legacy server (profile legacy-temporal). Same image and mounts as

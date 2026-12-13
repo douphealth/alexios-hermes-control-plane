@@ -88,11 +88,25 @@ start. The first deploy of this topology over the SQLite server is a cutover: se
 curl -fsS http://127.0.0.1:8080/readyz                    # {"status":"ready","database":true,"temporal":true}
 curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/capabilities
 curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/console/summary
+curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/system/status    # runs, writes and model calls in flight, kill switch
+curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/integrations/health  # last probe result per integration
 docker compose run --rm scheduler ahcp-probe-integrations   # real read-only probe of every integration
 docker compose run --rm temporal-admin temporal schedule list
 docker compose exec -T temporal wget -qO- http://127.0.0.1:7243/api/v1/cluster-info  # "persistenceStore":"postgres12"
 docker compose logs --since 10m scheduler | grep 'schedule ensured'
 ```
+
+Operator console: `http://<host>:8080/console`. Sign in with an API token; the session cookie is
+HttpOnly, SameSite=Strict, bound to that token (rotating the token ends it) and every change needs the
+CSRF header the page sends. Daily check (under a minute): Command Center shows blockers, what is
+running, pending approvals, top missions, verified results, model spend and integration health.
+`GET /v1/capabilities` reflects configuration only; health is VERIFIED only after a real read-only
+probe (`ahcp-probe-integrations`, also run by the scheduler every 30 minutes).
+
+Learning (`GET /v1/learning`, console "Results & Learning"): execution (did the change land and
+hold?) is reported apart from impact. Impact uses before/after windows of 7/14/28 days with 90%
+Student-t intervals and needs at least 5 measurements per group; there is no matched control or
+holdout yet, so a verdict is an association, not a causal estimate.
 
 ## 5. Controls (scope `controls:write`)
 
@@ -135,7 +149,17 @@ docker run --rm -v "${P}_wordpress_backups":/d -v "$PWD":/b busybox tar czf /b/w
 
 Restore a ledger dump with
 `pg_restore -U postgres -d hermes_control_plane --clean`. Restore the two Temporal dumps together,
-from the same backup run, with `temporal` stopped. Restore tests belong in the release checklist.
+from the same backup run, with `temporal` stopped.
+
+Restore drill (run it after changing the backup commands, and at least monthly on a disposable
+server): `python scripts/backup_restore_check.py <server dsn>` dumps a fixture ledger with
+`pg_dump -Fc`, restores it into an empty database, runs `ahcp-migrate` (must report none pending)
+and compares every table's row count and content digest. CI runs it on every push.
+
+Worker restarts: on SIGTERM (`docker compose up -d`, `docker compose stop`) the worker stops polling
+and lets in-flight activities finish for `WORKER_SHUTDOWN_GRACE_SECONDS` (default 60; compose waits
+90 s), so a model call or write in progress reports its result instead of being retried after its
+timeout. Activities still running at the deadline are cancelled and retried by the next worker.
 
 ## 7. Incidents
 
@@ -148,6 +172,8 @@ from the same backup run, with `temporal` stopped. Restore tests belong in the r
 | `BUDGET_EXHAUSTED` notes | Daily model cap reached; raise `MODEL_DAILY_BUDGET_USD` deliberately or wait for the UTC day |
 | `NO_EVIDENCE` notes | All evidence connectors failed or are unconfigured; see the run's connector errors |
 | `temporal-db-role` exits 1 | `POSTGRES_PASSWORD` does not match the one the volume was created with |
+| Integration FAILED/DEGRADED on the console | `docker compose run --rm scheduler ahcp-probe-integrations`; the error names the HTTP status, never the credential |
+| Credential exposed (in a repo, log or chat) | Revoke it at the provider first (WordPress: Users → Profile → Application Passwords → Revoke), issue a new one, put it in `.env.worker` (never `.env`), `docker compose up -d worker scheduler`, run the probe; then remove the copy from the source and ask the repository owner about a history purge |
 | `temporal` unhealthy | `docker compose logs temporal-schema temporal`; 503 from the healthcheck means PostgreSQL is unreachable |
 
 ## 8. Temporal cutover (SQLite → PostgreSQL)

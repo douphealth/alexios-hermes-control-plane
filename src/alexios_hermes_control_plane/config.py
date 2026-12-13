@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     temporal_namespace: str = "default"
     temporal_task_queue: str = "alexios-hermes-control-plane"
     max_concurrent_activities: int = Field(default=6, ge=1, le=24)
+    worker_shutdown_grace_seconds: int = Field(default=60, ge=0, le=600)
     database_url: str = "postgresql://postgres:postgres@localhost:5432/hermes_control_plane"
     database_pool_max_size: int = Field(default=10, ge=1, le=50)
     portfolio_sites_json: str | None = None

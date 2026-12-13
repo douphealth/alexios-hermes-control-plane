@@ -59,6 +59,8 @@ jobs:
           pytest -q -p no:cacheprovider -rs tests/test_write_safety.py tests/test_api_security.py \
             | tee db-tests.log
           ! grep -q "AHCP_TEST_DATABASE_URL is not set" db-tests.log
+      - name: Backup and restore drill (pg_dump -Fc, pg_restore, migrate, table digests)
+        run: python scripts/backup_restore_check.py postgresql://postgres:postgres@localhost:5432/postgres
       - name: Compose files resolve (dummy secret, nothing started) and refuse a missing one
         env:
           TEMPORAL_DB_PASSWORD: ci-config-check-only
