@@ -4,11 +4,13 @@ details are redacted. /healthz is public and reveals no configuration."""
 
 import asyncio
 import hmac
+import json
 import logging
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, get_args
 
 import uvicorn
@@ -31,7 +33,12 @@ from alexios_hermes_control_plane.api.security import (
 )
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.schemas.common import PortfolioRunRequest, RunMode
-from alexios_hermes_control_plane.services import controls
+from alexios_hermes_control_plane.services import (
+    controls,
+    inference,
+    integration_health,
+    opportunities,
+)
 from alexios_hermes_control_plane.services.capabilities import capabilities
 from alexios_hermes_control_plane.services.ledger import Ledger
 from alexios_hermes_control_plane.services.redaction import install_log_redaction, redact
@@ -326,19 +333,184 @@ async def list_capabilities(principal: Principal = RUNS_READ) -> dict[str, Any]:
 
 @app.get("/v1/console/summary")
 async def console_summary(principal: Principal = RUNS_READ) -> dict[str, Any]:
-    """One read for an operator console (Mission Control): recent runs, controls, writes."""
+    """One read for an operator console: what needs a decision now, measured results, spend
+    and verified integration health. Every number comes from a stored record; missing data is
+    reported as missing, never as zero."""
+    settings = get_settings()
     ledger = await _ledger()
     recent, control_state, writes = await asyncio.gather(
         ledger.recent_runs(10), controls.snapshot(), controls.list_intents(None, 200)
     )
+    health, spend, open_items, results = await asyncio.gather(
+        integration_health.snapshot(),
+        inference.spend_today(),
+        opportunities.listing(opportunities.OPEN, 200),
+        outcome_results(40),
+    )
     unresolved = set(control_state["unresolved_states"])
+    attention = [w for w in writes if w["state"] in unresolved]
+    missions = [o for o in open_items if o["state"] in ("PRIORITIZED", "AUTHORIZED", "EXECUTING")]
     return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "blockers": _blockers(settings, control_state, attention, health, spend),
+        "top_missions": missions[:3],
+        "approvals": [o for o in open_items if o["state"] == "PRIORITIZED"],
+        "opportunities": open_items,
+        "results": results,
+        "model_spend": {
+            **spend,
+            "limit_usd": (
+                str(settings.model_daily_budget_usd)
+                if settings.model_daily_budget_usd is not None
+                else None
+            ),
+            "limit_tokens": settings.model_daily_token_budget,
+        },
+        "integration_health": health,
         "recent_runs": recent,
         "controls": control_state,
-        "attention": [w for w in writes if w["state"] in unresolved],
-        "production_writes_enabled": get_settings().allow_production_writes,
-        "capabilities": capabilities(get_settings()),
+        "attention": attention,
+        "production_writes_enabled": settings.allow_production_writes,
+        "capabilities": capabilities(settings),
     }
+
+
+def _blockers(
+    settings: Any,
+    control_state: dict[str, Any],
+    attention: list[dict[str, Any]],
+    health: list[dict[str, Any]],
+    spend: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Deterministic, record-backed blockers for the default view."""
+    out: list[dict[str, str]] = []
+    for flag in control_state.get("flags", []):
+        if flag.get("paused") and flag.get("scope") == "global":
+            out.append(
+                {
+                    "code": "KILL_SWITCH_ON",
+                    "severity": "CRITICAL",
+                    "detail": f"All writes paused: {flag.get('reason') or 'no reason given'}",
+                }
+            )
+    for write in attention:
+        out.append(
+            {
+                "code": "UNRESOLVED_WRITE",
+                "severity": "CRITICAL",
+                "detail": f"{write.get('mutation_id')} is {write.get('state')} on "
+                f"{write.get('target_url') or write.get('site_id')}",
+            }
+        )
+    for item in health:
+        if item["status"] in ("FAILED", "DEGRADED"):
+            out.append(
+                {
+                    "code": f"INTEGRATION_{item['status']}",
+                    "severity": "CRITICAL" if item["status"] == "FAILED" else "WARNING",
+                    "detail": f"{item['integration']} ({item['scope']}): "
+                    f"{item.get('detail') or ''}",
+                }
+            )
+    if not health:
+        out.append(
+            {
+                "code": "INTEGRATION_HEALTH_UNKNOWN",
+                "severity": "WARNING",
+                "detail": "No integration probe has run yet (ahcp-probe-integrations).",
+            }
+        )
+    limit = settings.model_daily_budget_usd
+    if limit is not None and float(spend["usd"]) >= float(limit):
+        out.append(
+            {
+                "code": "MODEL_BUDGET_EXHAUSTED",
+                "severity": "WARNING",
+                "detail": f"{spend['usd']} USD of {limit} USD spent today.",
+            }
+        )
+    return out
+
+
+async def outcome_results(limit: int) -> list[dict[str, Any]]:
+    """Measured 7/14/28-day windows of executed changes, as stored (no derived claims)."""
+    rows = await (await db.pool()).fetch(
+        """
+        SELECT m.mutation_id, a.site_id, a.target_url, a.mutation_type, a.rolled_back,
+               m.window_days, m.status, m.baseline_status, m.period_start, m.period_end,
+               m.clicks, m.impressions, m.ctr, m.position,
+               m.baseline_clicks, m.baseline_impressions, m.baseline_ctr, m.baseline_position,
+               m.delta_json, m.measured_at
+          FROM autonomous_measurements m
+          JOIN autonomous_mutations a USING (mutation_id)
+         ORDER BY m.measured_at DESC
+         LIMIT $1
+        """,
+        limit,
+    )
+    out = []
+    for row in rows:
+        item = dict(row)
+        for key in ("period_start", "period_end", "measured_at"):
+            item[key] = item[key].isoformat() if item[key] else None
+        if isinstance(item.get("delta_json"), str):
+            item["delta_json"] = json.loads(item["delta_json"])
+        out.append(item)
+    return out
+
+
+class OpportunityDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["AUTHORIZED", "REJECTED"]
+    note: str = Field(min_length=3, max_length=1000)
+
+
+@app.get("/v1/opportunities")
+async def list_opportunities(
+    state: str | None = Query(default=None, max_length=200),
+    site: str | None = Query(default=None, max_length=255),
+    limit: int = Query(default=100, ge=1, le=500),
+    principal: Principal = RUNS_READ,
+) -> dict[str, Any]:
+    states = tuple(s for s in state.split(",") if s) if state else None
+    if states and not set(states) <= set(opportunities.TRANSITIONS):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown state")
+    return {"opportunities": await opportunities.listing(states, limit, site)}
+
+
+@app.get("/v1/opportunities/{opportunity_id}")
+async def get_opportunity(
+    opportunity_id: str = Path(min_length=3, max_length=128), principal: Principal = RUNS_READ
+) -> dict[str, Any]:
+    rows = [
+        o for o in await opportunities.listing(None, 500) if o["opportunity_id"] == opportunity_id
+    ]
+    if not rows:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "opportunity not found")
+    return {**rows[0], "history": await opportunities.history(opportunity_id)}
+
+
+@app.post("/v1/opportunities/{opportunity_id}/decision")
+async def decide_opportunity(
+    payload: OpportunityDecision,
+    opportunity_id: str = Path(min_length=3, max_length=128),
+    principal: Principal = CONTROLS_WRITE,
+) -> dict[str, Any]:
+    """A person's decision on a prioritized opportunity. AUTHORIZED approves the mission for
+    planning; it never authorizes a production write by itself."""
+    try:
+        return await opportunities.decide(
+            opportunity_id, payload.decision, principal.name, payload.note
+        )
+    except KeyError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "opportunity not found") from exc
+    except opportunities.InvalidTransition as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+
+@app.get("/v1/integrations/health")
+async def get_integration_health(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    return {"integrations": await integration_health.snapshot()}
 
 
 async def _claim_telegram_update(update_id: int, update: dict[str, Any]) -> bool:

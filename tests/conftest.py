@@ -30,6 +30,9 @@ _TABLES = (
     "inference_attempts",
     "inference_cache",
     "inference_flights",
+    "integration_health",
+    "opportunities",
+    "opportunity_events",
 )
 
 

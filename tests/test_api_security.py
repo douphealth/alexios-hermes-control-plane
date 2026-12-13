@@ -11,6 +11,7 @@ import asyncpg  # type: ignore[import-untyped]
 import httpx
 import pytest
 
+from alexios_hermes_control_plane import db
 from alexios_hermes_control_plane.activities import write_safety
 from alexios_hermes_control_plane.api import main, security
 from alexios_hermes_control_plane.config import get_settings
@@ -468,3 +469,45 @@ async def test_retention_keeps_the_write_trail_and_bounds_the_rest(
     assert purged["api_rate_limits"] == 1
     assert await database.fetchval("SELECT count(*) FROM api_audit_log") == 1
     assert await database.fetchval("SELECT scope_key FROM api_idempotency") == "pending-old"
+
+
+async def _seed_opportunity(pool: Any, state: str = "PRIORITIZED") -> None:
+    await pool.execute(
+        """
+        INSERT INTO opportunities(opportunity_id, pathway, code, site_id, target, title, state,
+            impact, uncertainty, risk, reversibility, time_to_signal_days, cost, priority)
+        VALUES('opp-1','RECOVERY','SITEMAP_ERROR','gearuptofit.com',
+               'https://gearuptofit.com/sitemap.xml','Fix the sitemap',$1,8,0.2,0.2,0.9,7,0.1,5)
+        """,
+        state,
+    )
+
+
+async def test_console_summary_reports_records_only(api: httpx.AsyncClient) -> None:
+    pool = await db.pool()
+    await _seed_opportunity(pool)
+    response = await api.get("/v1/console/summary", headers=auth(READER))
+    assert response.status_code == 200
+    body = response.json()
+    assert [o["opportunity_id"] for o in body["approvals"]] == ["opp-1"]
+    assert body["top_missions"][0]["title"] == "Fix the sitemap"
+    assert body["model_spend"]["calls"] == 0 and body["results"] == []
+    assert body["integration_health"] == []
+    assert {b["code"] for b in body["blockers"]} == {"INTEGRATION_HEALTH_UNKNOWN"}
+
+
+async def test_opportunity_decisions_follow_the_lifecycle(api: httpx.AsyncClient) -> None:
+    pool = await db.pool()
+    await _seed_opportunity(pool)
+    body = {"decision": "AUTHORIZED", "note": "go ahead"}
+    denied = await api.post("/v1/opportunities/opp-1/decision", json=body, headers=auth(READER))
+    assert denied.status_code == 403
+    ok = await api.post("/v1/opportunities/opp-1/decision", json=body, headers=auth())
+    assert ok.status_code == 200 and ok.json()["state"] == "AUTHORIZED"
+    assert ok.json()["decided_by"] == "owner"
+    again = await api.post("/v1/opportunities/opp-1/decision", json=body, headers=auth())
+    assert again.status_code == 409
+    detail = await api.get("/v1/opportunities/opp-1", headers=auth(READER))
+    assert [h["to_state"] for h in detail.json()["history"]] == ["AUTHORIZED"]
+    missing = await api.post("/v1/opportunities/nope/decision", json=body, headers=auth())
+    assert missing.status_code == 404
