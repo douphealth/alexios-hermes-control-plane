@@ -12,6 +12,10 @@
   const REJECTABLE = ['DISCOVERED', 'EVIDENCE_VERIFIED', 'PRIORITIZED', 'AUTHORIZED', 'EXECUTING'];
   const RESOLUTIONS = ['NOT_APPLIED', 'VALIDATED', 'ROLLED_BACK'];
   const WINDOWS = [7, 14, 28];
+  // Row limits of the endpoints this page reads (api/main.py), to say when a list may be cut off.
+  const RESULTS_LIMIT = 40;
+  const SUMMARY_OPEN_LIMIT = 200;
+  const OPPORTUNITY_LIMIT = 500;
   const WINDOW_STATUS = {
     OK: 'Measured: complete window with Search Console data for this URL.',
     NO_PAGE_DATA: 'Complete window, but Search Console has no row for this URL (no impressions, or a URL variant). No metrics recorded.',
@@ -323,7 +327,7 @@
     try {
       const [summary, opportunities, writes] = await Promise.allSettled([
         api('GET', '/v1/console/summary'),
-        api('GET', '/v1/opportunities?limit=500'),
+        api('GET', `/v1/opportunities?limit=${OPPORTUNITY_LIMIT}`),
         has(CONTROLS_READ) ? api('GET', '/v1/writes?limit=200') : Promise.resolve(null),
       ]);
       if (!state.session) return;
@@ -626,7 +630,10 @@
           }) : scopeNote(CONTROLS_WRITE, 'pause or unpause sites')));
       })));
     fill('sites', table,
-      muted('Open opportunities counts states DISCOVERED to EXECUTING. Sites paused only through WORDPRESS_PAUSED_SITES are not reported by the API.'));
+      muted('Open opportunities counts states DISCOVERED to EXECUTING. Sites paused only through WORDPRESS_PAUSED_SITES are not reported by the API.'),
+      (s.opportunities || []).length >= SUMMARY_OPEN_LIMIT
+        ? muted(`The summary loads at most ${SUMMARY_OPEN_LIMIT} open opportunities, so counts may be low.`)
+        : null);
   }
 
   // ---- Intelligence & Opportunities ------------------------------------------------------
@@ -672,7 +679,8 @@
           scoreCell('Cost', o.cost),
           td('Detail', button));
       })));
-    fill('opportunities', h('p', { class: 'muted' }, `${items.length} of ${state.opportunities.length} opportunities.`), table);
+    const capped = state.opportunities.length >= OPPORTUNITY_LIMIT ? ` (the first ${OPPORTUNITY_LIMIT} by priority)` : '';
+    fill('opportunities', h('p', { class: 'muted' }, `${items.length} of ${state.opportunities.length} opportunities${capped}.`), table);
   }
 
   async function openDetail(id, moveFocus) {
@@ -870,7 +878,10 @@
         h('h4', null, h('span', { class: 'wrap' }, first.target_url)),
         h('p', { class: 'muted' }, `${first.site_id} · ${first.mutation_type} · ${first.mutation_id}`,
           first.rolled_back ? ' · rolled back' : ''),
-        h('div', { class: 'windows' }, WINDOWS.map((d) => windowBlock(d, windows[d]))))));
+        h('div', { class: 'windows' }, WINDOWS.map((d) => windowBlock(d, windows[d]))))),
+      (s.results || []).length >= RESULTS_LIMIT
+        ? muted(`Only the latest ${RESULTS_LIMIT} recorded windows are loaded; an older window may read "not measured yet".`)
+        : null);
     const m = s.model_spend;
     fill('inference', dl([
       ['Calls made', String(m.calls)],

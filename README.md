@@ -130,9 +130,18 @@ docker compose up --build
 Endpoints:
 
 - API: `http://localhost:8080`
+- operator console: `http://localhost:8080/console`
 - health: `GET /healthz`
 - readiness: `GET /readyz`
 - Temporal UI: `http://localhost:8233`
+
+Operator console: sign in once by pasting an API token from `API_TOKENS_JSON`. The server keeps a
+12-hour session (only its SHA-256 is stored; HttpOnly, SameSite=Strict cookie, Secure over https
+or with `APP_ENV=production`) and the page calls the same `/v1` endpoints with the token's
+scopes; actions the token lacks a scope for are hidden with the reason. Cookie-authenticated
+writes must send the `X-AHCP-CSRF` header and a same-host `Origin`; bearer clients are unchanged.
+Rotating or removing a token ends its sessions. Browser tests: `bash scripts/console_e2e.sh`
+(needs PostgreSQL and Playwright for Node with Chromium; it rebuilds a disposable database).
 
 Start a portfolio run without Telegram:
 
