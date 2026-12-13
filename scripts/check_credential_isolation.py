@@ -41,9 +41,18 @@ def names(path: Path) -> set[str]:
 def main(argv: list[str]) -> int:
     root = Path(argv[1]) if len(argv) > 1 and not argv[1].startswith("--") else Path(".")
     strict = "--strict" in argv
-    shared, worker, api = names(root / ".env"), names(root / ".env.worker"), names(root / ".env.api")
-    problems = [f".env holds {k} (worker-only): move it to .env.worker" for k in sorted(shared & WORKER_ONLY)]
-    problems += [f".env holds {k} (API-only): move it to .env.api" for k in sorted(shared & API_ONLY)]
+    shared, worker, api = (
+        names(root / ".env"),
+        names(root / ".env.worker"),
+        names(root / ".env.api"),
+    )
+    problems = [
+        f".env holds {k} (worker-only): move it to .env.worker"
+        for k in sorted(shared & WORKER_ONLY)
+    ]
+    problems += [
+        f".env holds {k} (API-only): move it to .env.api" for k in sorted(shared & API_ONLY)
+    ]
     problems += [f".env.api holds {k} (worker-only)" for k in sorted(api & WORKER_ONLY)]
     problems += [f".env.worker holds {k} (API-only)" for k in sorted(worker & API_ONLY)]
     for problem in problems:

@@ -37,6 +37,7 @@ from alexios_hermes_control_plane.services.identity import site_key
 RAW = "https://raw.githubusercontent.com/{repo}/main/data/{path}"
 MAX_BYTES = 2_000_000
 STALE_DAYS = 7
+MEAN_DAYS = 7
 WINDOW_DAYS = 28
 MIN_DAYS_FOR_COMPARISON = 20
 PAGE_ROWS = 15
@@ -218,7 +219,14 @@ def bing_payloads(
         key=lambda pair: pair[0],
     )
     latest = baseline = None
+    recent_mean: dict[str, float | None] = {}
     if dated:
+        # Bing's crawl counters describe what was crawled that day and swing by 50-200% from
+        # one day to the next; decisions and materiality use the mean of the last 7 days.
+        last_days = [row for day, row in dated if day > dated[-1][0] - timedelta(days=MEAN_DAYS)]
+        for f in CRAWL_FIELDS:
+            values = [v for row in last_days if (v := _float(row.get(f))) is not None]
+            recent_mean[f] = round(sum(values) / len(values), 1) if values else None
         end = dated[-1][0]
         latest = {"date": end.isoformat(), **{f: _float(dated[-1][1].get(f)) for f in CRAWL_FIELDS}}
         older = [pair for pair in dated if pair[0] <= end - timedelta(days=WINDOW_DAYS)]
@@ -245,6 +253,7 @@ def bing_payloads(
         "export_age_days": age,
         "stale": stale,
         "latest": latest,
+        "recent_7d_mean": recent_mean,
         "baseline": baseline,
         "issue_counts_by_status": dict(sorted(codes.items())),
         "error_urls": len(errors),

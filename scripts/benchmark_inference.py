@@ -16,7 +16,12 @@ Limits, stated in the output: top queries have no history in these exports and a
 technical and index evidence are held constant (any change there forces a fresh analysis, so
 real reuse can only be lower on days such a change happens); page rows are weekly.
 
-  python scripts/benchmark_inference.py <gsc_dir> [--json]
+With --exports=<dir> (ACE data/ layout: ga4/<site>/ and bing/<site>/), each day also carries the
+GA4/Bing evidence Hermes collects from the exports as they stood that day (rows dated after the
+day are dropped, the pull date is the day); the Bing crawl-issue list has no history and is held
+at its current snapshot.
+
+  python scripts/benchmark_inference.py <gsc_dir> [--exports=<dir>] [--material-hours=N] [--json]
 """
 
 import csv
@@ -27,6 +32,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+from alexios_hermes_control_plane.activities import ace_exports
 from alexios_hermes_control_plane.services.fingerprint import analysis_fingerprint
 from alexios_hermes_control_plane.services.materiality import material_changes, signature
 
@@ -127,7 +133,61 @@ def site_evidence(site: str, folder: Path, end: date) -> list[dict[str, Any]]:
     ]
 
 
-def simulate(root: Path, only: list[str] | None = None, material_hours: int = 72) -> dict[str, Any]:
+def export_evidence(site: str, root: Path, day: date) -> list[dict[str, Any]]:
+    """GA4/Bing evidence for `site` as the exports stood on `day` (activities/ace_exports.py)."""
+    out: list[dict[str, Any]] = []
+    ga4, bing = root / "ga4" / site, root / "bing" / site
+    if (ga4 / "meta.json").exists():
+        meta = {**json.loads((ga4 / "meta.json").read_text()), "pulled": day.isoformat()}
+        daily = [r for r in _read(ga4 / "daily.csv") if r["date"] <= day.isoformat()]
+        weekly = [
+            r
+            for r in _read(ga4 / "page_weekly.csv")
+            if date.fromisoformat(r["week_start"]) + timedelta(days=6) <= day
+        ]
+        payload = ace_exports.ga4_payload(meta, daily, weekly, day)
+        out.append(
+            {
+                "evidence_id": f"{site}|ga4|{day}",
+                "site_id": site,
+                "kind": "ga4_traffic",
+                "payload": payload,
+            }
+        )
+    if (bing / "meta.json").exists():
+        meta = {**json.loads((bing / "meta.json").read_text()), "pulled": day.isoformat()}
+        perf, crawl = ace_exports.bing_payloads(
+            meta,
+            [r for r in _read(bing / "daily.csv") if r["date"] <= day.isoformat()],
+            [r for r in _read(bing / "crawl.csv") if r["date"] <= day.isoformat()],
+            _read(bing / "crawl_issues.csv") if (bing / "crawl_issues.csv").exists() else [],
+            day,
+        )
+        out.append(
+            {
+                "evidence_id": f"{site}|bingp|{day}",
+                "site_id": site,
+                "kind": "bing_performance",
+                "payload": perf,
+            }
+        )
+        out.append(
+            {
+                "evidence_id": f"{site}|bingc|{day}",
+                "site_id": site,
+                "kind": "bing_crawl",
+                "payload": crawl,
+            }
+        )
+    return out
+
+
+def simulate(
+    root: Path,
+    only: list[str] | None = None,
+    material_hours: int = 72,
+    exports: Path | None = None,
+) -> dict[str, Any]:
     sites = only or sorted(p.name for p in root.iterdir() if (p / "daily.csv").exists())
     last = max(date.fromisoformat(_read(root / s / "daily.csv")[-1]["date"]) for s in sites)
     first = min(date.fromisoformat(_read(root / s / "daily.csv")[0]["date"]) for s in sites)
@@ -140,6 +200,9 @@ def simulate(root: Path, only: list[str] | None = None, material_hours: int = 72
 
     def context(end: date) -> dict[str, Any]:
         evidence = [item for s in sites for item in site_evidence(s, root / s, end)]
+        if exports is not None:
+            # The exports are pulled daily; the run on `end + LAG` sees them up to that day.
+            evidence += [item for s in sites for item in export_evidence(s, exports, end)]
         return {
             "sites": [{"site_id": s} for s in sites],
             "evidence": evidence,
@@ -197,6 +260,11 @@ def simulate(root: Path, only: list[str] | None = None, material_hours: int = 72
             "top queries left out (no history in the exports)",
             "technical/index evidence held constant",
             "page rows are weekly aggregates",
+            *(
+                ["GA4/Bing from the ACE exports; Bing crawl issues held at the current snapshot"]
+                if exports is not None
+                else ["GA4/Bing export evidence not included"]
+            ),
             f"{CALLS_PER_ANALYSIS} model calls per fresh analysis (3 specialists, verifier, judge)",
         ],
     }
@@ -207,18 +275,23 @@ def _reason_kind(reason: str) -> str:
         return "top-5 pages changed"
     if "position" in reason:
         return "position moved"
+    for kind in ("ga4_traffic", "bing_performance", "bing_crawl"):
+        if kind in reason:
+            return f"{kind} moved"
     if "clicks" in reason or "impressions" in reason:
         return "clicks/impressions moved"
     return reason
 
 
-def per_site(root: Path, material_hours: int = 72) -> dict[str, Any]:
+def per_site(root: Path, material_hours: int = 72, exports: Path | None = None) -> dict[str, Any]:
     """Upper bound for a per-site incremental design (not implemented): each site re-analysed
     only when its own evidence changed materially. Counted in site-analyses, the unit that
     drives prompt size (the portfolio prompt carries every site's evidence)."""
     sites = sorted(p.name for p in root.iterdir() if (p / "daily.csv").exists())
-    fresh = {s: simulate(root, [s], material_hours)["after"]["fresh_analyses"] for s in sites}
-    runs = simulate(root, sites[:1], material_hours)["simulated_daily_runs"]
+    fresh = {
+        s: simulate(root, [s], material_hours, exports)["after"]["fresh_analyses"] for s in sites
+    }
+    runs = simulate(root, sites[:1], material_hours, exports)["simulated_daily_runs"]
     before = runs * len(sites)
     after = sum(fresh.values())
     return {
@@ -231,11 +304,14 @@ def per_site(root: Path, material_hours: int = 72) -> dict[str, Any]:
 
 def main() -> None:
     hours = MATERIAL_HOURS
+    exports: Path | None = None
     for arg in sys.argv:
         if arg.startswith("--material-hours="):
             hours = int(arg.split("=", 1)[1])
-    result = simulate(Path(sys.argv[1]), material_hours=hours)
-    result["per_site_upper_bound"] = per_site(Path(sys.argv[1]), hours)
+        if arg.startswith("--exports="):
+            exports = Path(arg.split("=", 1)[1])
+    result = simulate(Path(sys.argv[1]), material_hours=hours, exports=exports)
+    result["per_site_upper_bound"] = per_site(Path(sys.argv[1]), hours, exports)
     if "--json" in sys.argv:
         print(json.dumps(result, indent=1))  # noqa: T201
         return

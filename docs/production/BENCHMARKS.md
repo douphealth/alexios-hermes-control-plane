@@ -32,6 +32,28 @@ and builds the top-5 set from pages with at least 5 clicks. The 21 remaining fre
 are real movements: sustained position gains of 10 or more on two sites, a 23% click drop with
 the average position sliding from 16.6 to 25.8 on another, and top-page swaps.
 
+### With GA4 and Bing export evidence in every run
+
+The same replay with `--exports=<dir>` adds the GA4/Bing evidence Hermes now collects
+(`activities/ace_exports.py`), rebuilt for each simulated day from the ACE exports as they stood
+that day (60 export files, 9 sites; Bing crawl-issue lists have no history and are held at the
+current snapshot).
+
+| Materiality rule for the GA4/Bing kinds | Fresh analyses | Model calls | Reduction |
+|---|---:|---:|---:|
+| Raw daily counters (20% + floors) | 33 | 165 | 5.7% |
+| Bing crawl counters as 7-day means | 25 | 125 | 28.6% |
+| Findings changed (appear or clear) | 26 | 130 | 25.7% |
+| **New findings only (shipped)** | **23** | **115** | **34.3%** |
+
+Bing's crawl counters are daily snapshots (`crawl_errors` 40 -> 129 between consecutive days), so
+comparing them raw re-ran the analysis almost every day. The models see GA4/Bing evidence only as
+one-line summaries while the deterministic detectors (`services/pathways.py`) watch the values, so
+the shipped rule treats these kinds as material only when a detector finds something the original
+analysis did not have (or an export goes stale / a 28-day comparison becomes possible); a cleared
+finding needs no model work and its opportunity is superseded deterministically. The 2 extra fresh
+analyses against GSC-only (23 vs 21) are new findings: GA4 organic drops and Bing click drops.
+
 Not reached: the 70-90% target for routine inference. On this period the portfolio-level design
 reaches 40%. The next lever is measured but not implemented: re-analysing only the sites whose own
 evidence changed materially would cut site-analyses (the unit that sizes the portfolio prompt)
@@ -48,7 +70,9 @@ mkdir -p /tmp/gsc && cd /tmp/gsc
 for s in <site> ...; do mkdir -p $s; for f in daily.csv page_weekly.csv; do
   gh api "repos/douphealth/amazon-optimization/contents/data/gsc/$s/$f" \
     -H "Accept: application/vnd.github.raw" > $s/$f; done; done
-python scripts/benchmark_inference.py /tmp/gsc [--material-hours=168] [--json]
+python scripts/benchmark_inference.py /tmp/gsc [--exports=/tmp/ace] [--material-hours=168] [--json]
+# /tmp/ace: data/ga4/<site>/{meta.json,daily.csv,page_weekly.csv} and
+#           data/bing/<site>/{meta.json,daily.csv,crawl.csv,crawl_issues.csv}, fetched the same way
 ```
 
 ## Per-call savings that need production traffic to measure

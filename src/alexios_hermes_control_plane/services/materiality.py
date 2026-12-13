@@ -18,9 +18,11 @@ when nothing meaningful moved. Two pieces decide reuse instead:
    - noise floors: a position change counts only when both windows have at least 100 impressions
      (an average over fewer impressions swings by whole pages on a single query), and the
      relative position limit reflects how flat click-through is beyond the first page;
-   - GA4/Bing exports (ga4_traffic, bing_performance, bing_crawl): their 28-day counts moved by
-     more than REL and the kind's absolute floor (COUNT_FLOORS), or a flag changed (export went
-     stale, comparison became possible) or the set of top 4xx/5xx URLs changed;
+   - GA4/Bing exports (ga4_traffic, bing_performance, bing_crawl): the models see these only as
+     one-line summaries and the deterministic detectors (services/pathways.py) watch their values,
+     so they are material when the detectors find something the original analysis did not have
+     (cleared findings are not: they need no model work) or a state flag changes (export went
+     stale, a 28-day comparison became possible);
    - technical_health, index_health and any other kind: any change to the payload outside
      volatile fields (timestamps, ages, latencies). Crawl, status, robots, sitemap and index
      changes are always material.
@@ -42,19 +44,6 @@ POSITION_ROW = 2.0
 POSITION_REL = 0.10
 MIN_IMPRESSIONS_FOR_POSITION = 100.0
 MIN_CLICKS_FOR_TOP = 5.0
-COUNT_FLOORS = {
-    "organic_sessions": 30.0,
-    "sessions": 50.0,
-    "amazon_clicks": 10.0,
-    "clicks": 20.0,
-    "impressions": 300.0,
-    "in_index": 50.0,
-    "code_4xx": 10.0,
-    "code_5xx": 5.0,
-    "crawl_errors": 10.0,
-    "blocked_by_robots": 10.0,
-    "error_urls": 5.0,
-}
 _VOLATILE = frozenset(
     {
         "observed_at",
@@ -115,43 +104,24 @@ def _item_signature(item: dict[str, Any]) -> dict[str, Any]:
         top = sorted(rows, key=lambda r: (-(_num(r.get("clicks")) or 0.0), str(r.get(key))))
         return {"type": "rows", "top": {str(row.get(key)): _metrics(row) for row in top[:TOP_N]}}
     if kind in ("ga4_traffic", "bing_performance", "bing_crawl"):
-        return _count_signature(kind, payload)
+        return _detector_signature(item, payload)
     return {"type": "exact", "digest": _digest(_strip(payload))}
 
 
-def _count_signature(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _detector_signature(item: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """GA4/Bing evidence is owned by the deterministic detectors (services/pathways.py): the models
+    see only its one-line summary. It is material when what the detectors find changes (an
+    opportunity appears or clears) or its state flags change, not when counters drift."""
+    from alexios_hermes_control_plane.services import pathways
+
+    found, _ = pathways.detect([{**item, "site_id": item.get("site_id") or "-"}])
     daily = payload.get("organic_daily") or payload.get("daily") or {}
-    current = daily.get("current") if isinstance(daily, dict) else None
-    current = current if isinstance(current, dict) else {}
-    flags: dict[str, Any] = {"stale": payload.get("stale")}
-    values: dict[str, float | None] = {}
-    if kind == "ga4_traffic":
-        flags["comparable"] = daily.get("comparable") if isinstance(daily, dict) else None
-        values = {
-            "organic_sessions": _num(current.get("organic_sessions")),
-            "sessions": _num(current.get("sessions")),
-            "amazon_clicks": _num(payload.get("amazon_clicks_on_tracked_pages")),
-        }
-    elif kind == "bing_performance":
-        flags["comparable"] = daily.get("comparable") if isinstance(daily, dict) else None
-        values = {
-            "clicks": _num(current.get("clicks")),
-            "impressions": _num(current.get("impressions")),
-        }
-    else:
-        raw_latest = payload.get("latest")
-        latest: dict[str, Any] = raw_latest if isinstance(raw_latest, dict) else {}
-        values = {
-            name: _num(latest.get(name))
-            for name in ("in_index", "code_4xx", "code_5xx", "crawl_errors", "blocked_by_robots")
-        }
-        values["error_urls"] = _num(payload.get("error_urls"))
-        flags["top_error_urls"] = sorted(
-            str(row.get("url"))
-            for row in payload.get("top_error_urls") or []
-            if isinstance(row, dict)
-        )
-    return {"type": "counts", "values": values, "flags": flags}
+    flags = {
+        "stale": payload.get("stale"),
+        "comparable": daily.get("comparable") if isinstance(daily, dict) else None,
+    }
+    detections = sorted(f"{o['code']}|{o['target']}" for o in found)
+    return {"type": "detections", "detections": detections, "flags": flags}
 
 
 def signature(
@@ -240,13 +210,15 @@ def material_changes(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
                 reasons += _metric_changes(
                     old_top[name], new_top[name], POSITION_ROW, f"{key} {name}"
                 )
-        elif before["type"] == "counts":
+        elif before["type"] == "detections":
             if before.get("flags") != after.get("flags"):
                 reasons.append(f"{key}: state changed")
-            old_values, new_values = before.get("values") or {}, after.get("values") or {}
-            for name in sorted(set(old_values) | set(new_values)):
-                if _moved(old_values.get(name), new_values.get(name), COUNT_FLOORS.get(name, 0.0)):
-                    reasons.append(f"{key} {name} {old_values.get(name)} -> {new_values.get(name)}")
+            # Only a new finding is material. A cleared one creates no model work (the opportunity
+            # is superseded deterministically), and comparing against the original analysis means
+            # a finding that flaps around its threshold counts once, not every time it reappears.
+            added = sorted(set(after["detections"]) - set(before["detections"]))
+            if added:
+                reasons.append(f"{key}: new detections {added[:3]}")
         else:
             reasons.append(f"{key}: unknown signature type")
     return reasons

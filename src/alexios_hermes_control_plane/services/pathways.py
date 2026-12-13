@@ -295,7 +295,8 @@ def _bing_crawl(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
                 uncertainty_add=extra,
             )
         )
-    errors_5xx = _num(latest.get("code_5xx")) or 0.0
+    mean = payload.get("recent_7d_mean") or {}
+    errors_5xx = _num(mean.get("code_5xx")) or 0.0  # daily counts are noisy: 7-day mean
     if errors_5xx >= 5:
         found.append(
             _make(
@@ -303,10 +304,10 @@ def _bing_crawl(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
                 "BING_5XX",
                 f"https://{site}/",
                 evidence_ids=ids,
-                observed={"code_5xx": errors_5xx, "date": latest.get("date")},
+                observed={"code_5xx_7d_mean": errors_5xx, "date": latest.get("date")},
                 stake=errors_5xx,
-                stake_unit="URLs answering 5xx (Bing)",
-                criteria=[{"check": "Bing code_5xx below 5", "within_days": 14}],
+                stake_unit="URLs answering 5xx per day (Bing, 7-day mean)",
+                criteria=[{"check": "Bing code_5xx 7-day mean below 5", "within_days": 14}],
                 reasons=["SERVER_ERRORS"],
                 uncertainty_add=extra,
             )

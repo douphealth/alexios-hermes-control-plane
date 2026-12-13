@@ -170,6 +170,7 @@ def test_bing_crawl_detects_linked_errors_and_index_drop() -> None:
         {
             "stale": False,
             "latest": {"date": "2026-12-09", "in_index": 600, "code_5xx": 7},
+            "recent_7d_mean": {"code_5xx": 7.0},
             "baseline": {"date": "2026-11-01", "in_index": 900},
             "top_error_urls": [
                 {"url": "https://x.test/gone/", "http_code": 404, "in_links": 3},

@@ -79,6 +79,7 @@ def test_site_evidence_reads_each_export_without_guessing() -> None:
     assert bing["stale"] is True and bing["export_age_days"] == 9
     crawl = by_kind["bing_crawl"]["payload"]
     assert crawl["latest"]["in_index"] == 600 and crawl["baseline"]["in_index"] == 900
+    assert crawl["recent_7d_mean"]["code_5xx"] == 1.0  # only 2026-12-09 is within 7 days
     assert [e["url"] for e in crawl["top_error_urls"]] == [
         "https://x.test/gone/",
         "https://x.test/err/",
@@ -98,7 +99,7 @@ def test_a_site_without_exports_produces_no_evidence() -> None:
     assert ace_exports.site_evidence("none.test", {}, "o/r", TODAY, "now") == []
 
 
-def test_daily_refresh_is_immaterial_but_a_real_move_is_not() -> None:
+def test_exports_are_material_only_through_new_detections() -> None:
     def sig(files: dict[str, bytes | None]) -> dict:
         ev = ace_exports.site_evidence("x.test", files, "o/r", TODAY, "now")
         return signature(
@@ -106,10 +107,14 @@ def test_daily_refresh_is_immaterial_but_a_real_move_is_not() -> None:
         )
 
     base = sig(_site_files())
-    assert material_changes(base, sig(_site_files(organic=11))) == []
-    moved = material_changes(base, sig(_site_files(organic=20)))
-    assert any("organic_sessions" in reason for reason in moved)
-    assert any("code_5xx" in r for r in material_changes(base, sig(_site_files(crawl_5xx=9))))
+    # Counters drift (organic sessions +100%) without a new finding: no fresh analysis.
+    assert material_changes(base, sig(_site_files(organic=20))) == []
+    # Bing server errors cross the detector threshold: a new finding is material.
+    spiking = sig(_site_files(crawl_5xx=9))
+    reasons = material_changes(base, spiking)
+    assert any("new detections" in r and "BING_5XX" in r for r in reasons)
+    # The finding clearing again needs no model work.
+    assert material_changes(spiking, base) == []
 
 
 @pytest.fixture
