@@ -11,5 +11,5 @@ PY
 ruff check .
 mypy src
 pytest -q
-docker compose config --quiet
+TEMPORAL_DB_PASSWORD="${TEMPORAL_DB_PASSWORD:-config-check-only}" docker compose config --quiet
 printf 'validation: PASS\n'
