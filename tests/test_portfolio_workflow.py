@@ -79,6 +79,7 @@ async def test_fresh_inputs_run_the_full_analysis() -> None:
     result = await run()
     assert "ledger_prepare_analysis" in fakes.CALLS
     assert "collect_index_engine_evidence" in fakes.CALLS
+    assert "collect_ace_export_evidence" in fakes.CALLS
     assert "run_judge" in fakes.CALLS and "run_verifier" in fakes.CALLS
     assert any(c.startswith("run_specialist:") for c in fakes.CALLS)
     assert result["status"] == "DONE"

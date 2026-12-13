@@ -7,7 +7,7 @@ from alexios_hermes_control_plane import db
 from alexios_hermes_control_plane.config import Settings, get_settings
 from alexios_hermes_control_plane.models.registry import ModelRegistry
 from alexios_hermes_control_plane.prompts import PROMPT_VERSION
-from alexios_hermes_control_plane.services import inference
+from alexios_hermes_control_plane.services import inference, learning, opportunities, pathways
 from alexios_hermes_control_plane.services.fingerprint import analysis_fingerprint
 from alexios_hermes_control_plane.services.ledger import Ledger
 from alexios_hermes_control_plane.services.materiality import signature
@@ -91,6 +91,7 @@ async def ledger_prepare_analysis(
     ledger = await _get_ledger()
     await ledger.set_fingerprint(run_id, fingerprint, material)
     stored = await ledger.store_evidence(run_id, list(context.get("evidence", [])))
+    detection = await _record_opportunities(list(context.get("evidence", [])))
     match = None
     note = None
     if settings.analysis_reuse_max_age_hours > 0:
@@ -122,7 +123,24 @@ async def ledger_prepare_analysis(
         "result": match[1] if match else None,
         "reuse_note": note,
         "budget": budget,
+        "opportunities": detection,
     }
+
+
+async def _record_opportunities(evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    """Deterministic RECOVERY/GROWTH/MONETIZATION detection on this run's stored evidence.
+
+    Detection never blocks the analysis: a failure is reported in the result and logged.
+    """
+    try:
+        detected, covered = pathways.detect(evidence)
+        counts: dict[str, Any] = await opportunities.record_detected(detected, covered)
+        counts["lifecycle"] = await learning.advance_from_outcomes()
+    except Exception as exc:  # noqa: BLE001 - detection is advisory to this run
+        activity.logger.warning("opportunity detection failed: %s", type(exc).__name__)
+        return {"error": type(exc).__name__}
+    counts["detected"] = len(detected)
+    return counts
 
 
 async def _budget_state(settings: Settings) -> dict[str, Any] | None:

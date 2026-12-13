@@ -83,6 +83,12 @@ async def index_engine(sites: list[dict[str, str]]) -> dict[str, Any]:
     return {"evidence": [], "note": "Index Engine fixture.", "errors": []}
 
 
+@activity.defn(name="collect_ace_export_evidence")
+async def ace_exports(sites: list[dict[str, str]]) -> dict[str, Any]:
+    _record("collect_ace_export_evidence")
+    return {"evidence": [], "note": "GA4/Bing exports fixture.", "errors": []}
+
+
 @activity.defn(name="run_specialist")
 async def specialist(role: str, objective: str, context: dict[str, Any]) -> dict[str, Any]:
     _record(f"run_specialist:{role}")
@@ -183,6 +189,7 @@ ACTIVITIES = [
     gsc,
     technical,
     index_engine,
+    ace_exports,
     specialist,
     configured_roles,
     verifier,

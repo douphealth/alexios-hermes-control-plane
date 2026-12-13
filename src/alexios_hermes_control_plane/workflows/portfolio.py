@@ -8,6 +8,7 @@ from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError
 
 with workflow.unsafe.imports_passed_through():
+    from alexios_hermes_control_plane.activities.ace_exports import collect_ace_export_evidence
     from alexios_hermes_control_plane.activities.agents import (
         run_judge,
         run_specialist,
@@ -55,6 +56,8 @@ with workflow.unsafe.imports_passed_through():
 _ANALYSIS_EFFICIENCY = "analysis-efficiency-v1"
 # Replay marker: runs started before this patch collect GSC and technical evidence only.
 _INDEX_ENGINE_EVIDENCE = "index-engine-evidence-v1"
+# Replay marker: runs started before this patch collect no GA4/Bing export evidence.
+_ACE_EXPORTS_EVIDENCE = "ace-exports-evidence-v1"
 
 
 def _failed_specialist_payload(role: str, exc: BaseException) -> dict[str, Any]:
@@ -333,6 +336,14 @@ class PortfolioOptimizationWorkflow:
                 retry_policy=RetryPolicy(maximum_attempts=2),
             )
             sources.append(cast(dict[str, Any], index_result))
+        if workflow.patched(_ACE_EXPORTS_EVIDENCE):
+            ace_result = await workflow.execute_activity(
+                collect_ace_export_evidence,
+                args=[config_sites],
+                start_to_close_timeout=timedelta(minutes=2),
+                retry_policy=RetryPolicy(maximum_attempts=2),
+            )
+            sources.append(cast(dict[str, Any], ace_result))
         evidence: list[dict[str, Any]] = []
         notes: list[str] = []
         errors: list[str] = []

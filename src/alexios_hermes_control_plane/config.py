@@ -137,6 +137,8 @@ class Settings(BaseSettings):
     coordination_token: str | None = None
     coordination_stale_days: int = Field(default=2, ge=1, le=14)
     coordination_edit_days: int = Field(default=3, ge=1, le=60)
+    # GA4/Bing evidence from the ACE repository's committed exports (activities/ace_exports.py).
+    ace_exports_enabled: bool = True
 
     # Index Engine dashboard read API (READ_TOKEN); unset = the integration is reported unavailable.
     index_engine_url: str | None = None

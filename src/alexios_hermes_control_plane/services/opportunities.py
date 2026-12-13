@@ -179,10 +179,10 @@ async def record_detected(
                     """,
                     *values,
                 )
-                verified = await connection.fetchval(
-                    "SELECT count(*) = jsonb_array_length($2::jsonb) FROM evidence_items "
-                    "WHERE evidence_id IN (SELECT jsonb_array_elements_text($2::jsonb))",
-                    item["opportunity_id"],
+                # No cited evidence is never "verified".
+                verified = bool(item["evidence_ids"]) and await connection.fetchval(
+                    "SELECT count(*) = jsonb_array_length($1::jsonb) FROM evidence_items "
+                    "WHERE evidence_id IN (SELECT jsonb_array_elements_text($1::jsonb))",
                     json.dumps(item["evidence_ids"]),
                 )
                 steps = ["EVIDENCE_VERIFIED", "PRIORITIZED"] if verified else []
