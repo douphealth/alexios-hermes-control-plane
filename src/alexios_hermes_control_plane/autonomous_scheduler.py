@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -40,6 +41,7 @@ from temporalio.client import (
 from temporalio.service import RPCError, RPCStatusCode
 
 from alexios_hermes_control_plane.config import Settings, get_settings
+from alexios_hermes_control_plane.services import retention
 from alexios_hermes_control_plane.workflows.autonomous import AutonomousGrowthWorkflow
 from alexios_hermes_control_plane.workflows.measurement import OutcomeMeasurementWorkflow
 
@@ -48,6 +50,7 @@ logger = logging.getLogger("ahcp.autonomous_scheduler")
 GROWTH_SCHEDULE_ID = "autonomous-growth"
 MEASUREMENT_SCHEDULE_ID = "autonomous-measurement"
 RECONCILE_SECONDS = 300
+PURGE_SECONDS = 24 * 3600
 
 
 @dataclass(frozen=True)
@@ -224,7 +227,14 @@ async def main() -> None:
         settings.autonomous_growth_mode,
     )
     client: Client | None = None
+    last_purge = 0.0
     while True:
+        if time.monotonic() - last_purge > PURGE_SECONDS:
+            try:
+                await retention.purge(settings)
+                last_purge = time.monotonic()
+            except Exception:
+                logger.exception("retention purge failed; retried next pass")
         try:
             client = client or await _connect(settings)
             actions = await ensure_schedules(client, settings)

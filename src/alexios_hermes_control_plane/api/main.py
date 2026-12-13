@@ -17,12 +17,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from alexios_hermes_control_plane import db
+from alexios_hermes_control_plane.api.body_limit import BodyLimit
 from alexios_hermes_control_plane.api.security import (
     Principal,
     audit,
     client_address,
-    idempotent_replay,
-    idempotent_store,
+    idempotency_abandon,
+    idempotency_claim,
+    idempotency_complete,
     request_digest,
     require,
     scope_key,
@@ -54,6 +56,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Alexios Hermes Control Plane", version="0.5.0", lifespan=lifespan)
 MAX_BODY_BYTES = 256 * 1024
+app.add_middleware(BodyLimit, max_bytes=MAX_BODY_BYTES)
 RUN_ID = r"^[A-Za-z0-9._:-]{1,128}$"
 _AUDITED_PREFIXES = ("/v1/", "/telegram/")
 RUNS_READ = require("runs:read")
@@ -175,11 +178,10 @@ async def start_portfolio_run(
     principal: Principal = RUNS_WRITE,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
-    scoped = digest = None
+    scoped = None
     if idempotency_key:
         scoped = scope_key(principal, "runs.portfolio", idempotency_key)
-        digest = request_digest(body.model_dump(mode="json"))
-        replay = await idempotent_replay(scoped, digest)
+        replay = await idempotency_claim(scoped, request_digest(body.model_dump(mode="json")))
         if replay is not None:
             return {**replay, "idempotent_replay": True}
     try:
@@ -187,10 +189,16 @@ async def start_portfolio_run(
             body, idempotency_key=scoped
         )
     except PermissionError as exc:
+        if scoped:
+            await idempotency_abandon(scoped)
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except BaseException:
+        if scoped:
+            await idempotency_abandon(scoped)
+        raise
     result = {"run_id": run_id, "status": "STARTED"}
-    if scoped and digest:
-        await idempotent_store(scoped, digest, 202, result)
+    if scoped:
+        await idempotency_complete(scoped, 202, result)
     return result
 
 

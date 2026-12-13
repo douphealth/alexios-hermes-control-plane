@@ -99,6 +99,24 @@ class RateLimiter:
 limiter = RateLimiter()
 
 
+async def shared_rate_limit(bucket: str, limit: int) -> int | None:
+    """A fixed one-minute window counted in PostgreSQL, shared by every API replica. None when
+    allowed, else seconds until the window resets. Fails closed: no database, no request."""
+    connection_pool = await pool()
+    row = await connection_pool.fetchrow(
+        """
+        INSERT INTO api_rate_limits(bucket, window_start, hits)
+        VALUES($1, date_trunc('minute', now()), 1)
+        ON CONFLICT (bucket, window_start) DO UPDATE SET hits = api_rate_limits.hits + 1
+        RETURNING hits, 60 - extract(epoch FROM now() - window_start)::int AS reset_in
+        """,
+        bucket,
+    )
+    if int(row["hits"]) > limit:
+        return max(1, int(row["reset_in"]))
+    return None
+
+
 def client_address(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
@@ -121,7 +139,9 @@ def require(scope: str) -> Any:
         request.state.principal = principal.name
         if scope not in principal.scopes:
             raise HTTPException(status_code=403, detail=f"Token lacks scope {scope}")
-        retry = limiter.check(f"principal:{principal.name}", settings.api_rate_limit_per_minute)
+        retry = await shared_rate_limit(
+            f"principal:{principal.name}", settings.api_rate_limit_per_minute
+        )
         if retry is not None:
             raise HTTPException(429, "Rate limit exceeded", headers={"Retry-After": str(retry)})
         return principal
@@ -140,30 +160,74 @@ def scope_key(principal: Principal, route: str, key: str) -> str:
     return f"{principal.name}:{route}:{key}"
 
 
-async def idempotent_replay(scoped: str, digest: str) -> dict[str, Any] | None:
-    """The stored response for a repeated key, 409 when the same key carried another request."""
-    row = await (await pool()).fetchrow(
-        "SELECT request_sha256, status_code, response_json FROM api_idempotency WHERE scope_key=$1",
-        scoped,
-    )
-    if row is None:
+IDEMPOTENCY_TAKEOVER_SECONDS = 120
+
+
+def _stored(value: Any) -> dict[str, Any]:
+    return dict(json.loads(value) if isinstance(value, str) else value)
+
+
+async def idempotency_claim(scoped: str, digest: str) -> dict[str, Any] | None:
+    """Claim `scoped` before any work. None: this request owns the key and must call
+    `idempotency_complete` (or `idempotency_abandon`). A dict: the stored response to replay.
+    409: the key carried another request, or the same request is still in flight. A claim left
+    PENDING by a crashed request is taken over after IDEMPOTENCY_TAKEOVER_SECONDS; dispatch is
+    keyed on the same value (deterministic workflow id), so a takeover cannot start twice."""
+    connection_pool = await pool()
+    async with connection_pool.acquire() as connection, connection.transaction():
+        claimed = await connection.fetchval(
+            """
+            INSERT INTO api_idempotency(
+                scope_key, request_sha256, status_code, response_json, state, claimed_at)
+            VALUES($1, $2, 0, '{}'::jsonb, 'PENDING', now())
+            ON CONFLICT (scope_key) DO NOTHING RETURNING 1
+            """,
+            scoped,
+            digest,
+        )
+        if claimed:
+            return None
+        row = await connection.fetchrow(
+            "SELECT request_sha256, state, response_json, "
+            "claimed_at < now() - make_interval(secs => $2) AS abandoned "
+            "FROM api_idempotency WHERE scope_key=$1 FOR UPDATE",
+            scoped,
+            float(IDEMPOTENCY_TAKEOVER_SECONDS),
+        )
+        if row is None:
+            raise HTTPException(
+                409, "Idempotency-Key is being released; retry", headers={"Retry-After": "1"}
+            )
+        if row["request_sha256"] != digest:
+            raise HTTPException(409, "Idempotency-Key was already used with a different request")
+        if row["state"] == "DONE":
+            return _stored(row["response_json"])
+        if not row["abandoned"]:
+            raise HTTPException(
+                409,
+                "A request with this Idempotency-Key is in progress",
+                headers={"Retry-After": "2"},
+            )
+        await connection.execute(
+            "UPDATE api_idempotency SET claimed_at=now() WHERE scope_key=$1", scoped
+        )
         return None
-    if row["request_sha256"] != digest:
-        raise HTTPException(409, "Idempotency-Key was already used with a different request")
-    stored = row["response_json"]
-    return dict(json.loads(stored) if isinstance(stored, str) else stored)
 
 
-async def idempotent_store(
-    scoped: str, digest: str, status_code: int, response: dict[str, Any]
-) -> None:
+async def idempotency_complete(scoped: str, status_code: int, response: dict[str, Any]) -> None:
     await (await pool()).execute(
-        "INSERT INTO api_idempotency(scope_key, request_sha256, status_code, response_json) "
-        "VALUES($1,$2,$3,$4::jsonb) ON CONFLICT (scope_key) DO NOTHING",
+        "UPDATE api_idempotency SET state='DONE', status_code=$2, response_json=$3::jsonb "
+        "WHERE scope_key=$1 AND state='PENDING'",
         scoped,
-        digest,
         status_code,
         json.dumps(response, default=str),
+    )
+
+
+async def idempotency_abandon(scoped: str) -> None:
+    """The work failed before dispatch: free the key so the client may retry."""
+    await (await pool()).execute(
+        "DELETE FROM api_idempotency WHERE scope_key=$1 AND state='PENDING'", scoped
     )
 
 

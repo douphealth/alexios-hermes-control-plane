@@ -1,6 +1,7 @@
 """API security: authentication, scopes, rate limits, scoped idempotency, audit, redaction,
 operator controls and the Telegram webhook. Runs the ASGI app in-process against PostgreSQL."""
 
+import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator
@@ -13,6 +14,7 @@ import pytest
 from alexios_hermes_control_plane.activities import write_safety
 from alexios_hermes_control_plane.api import main, security
 from alexios_hermes_control_plane.config import get_settings
+from alexios_hermes_control_plane.schemas.common import PortfolioRunRequest
 
 OWNER = "owner-token-0123456789abcdef"
 READER = "reader-token-0123456789abcdef"
@@ -338,3 +340,131 @@ async def test_capabilities_are_authenticated_and_honest(api: httpx.AsyncClient)
     assert by_id["technical_probe"]["status"] == "AVAILABLE"
     summary = await api.get("/v1/console/summary", headers=auth(READER))
     assert "capabilities" in summary.json()
+
+
+async def test_concurrent_requests_with_one_key_dispatch_once(
+    api: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    started: list[str | None] = []
+
+    async def slow_start(self: Any, request: Any, **kwargs: Any) -> str:
+        started.append(kwargs.get("idempotency_key"))
+        entered.set()
+        await gate.wait()
+        return "portfolio-slow"
+
+    monkeypatch.setattr(main.WorkflowService, "start_portfolio_run", slow_start)
+    headers = {**auth(), "Idempotency-Key": "race-1"}
+    first = asyncio.create_task(
+        api.post("/v1/runs/portfolio", json={"objective": "audit pages"}, headers=headers)
+    )
+    await entered.wait()
+    same = await api.post("/v1/runs/portfolio", json={"objective": "audit pages"}, headers=headers)
+    other = await api.post("/v1/runs/portfolio", json={"objective": "other"}, headers=headers)
+    gate.set()
+    assert (await first).status_code == 202
+    assert same.status_code == 409 and same.headers["Retry-After"] == "2"
+    assert other.status_code == 409 and "different request" in other.json()["detail"]
+    assert started == ["owner:runs.portfolio:race-1"]
+    replay = await api.post(
+        "/v1/runs/portfolio", json={"objective": "audit pages"}, headers=headers
+    )
+    assert replay.json() == {
+        "run_id": "portfolio-slow",
+        "status": "STARTED",
+        "idempotent_replay": True,
+    }
+
+
+async def test_failed_dispatch_frees_the_key(
+    api: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[int] = []
+
+    async def refuse_once(self: Any, request: Any, **kwargs: Any) -> str:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise PermissionError("Production writes are disabled at the control-plane level")
+        return "portfolio-ok"
+
+    headers = {**auth(), "Idempotency-Key": "k-fail"}
+    monkeypatch.setattr(main.WorkflowService, "start_portfolio_run", refuse_once)
+    body = {"objective": "audit pages"}
+    assert (await api.post("/v1/runs/portfolio", json=body, headers=headers)).status_code == 403
+    assert (await api.post("/v1/runs/portfolio", json=body, headers=headers)).status_code == 202
+
+
+async def test_abandoned_claim_is_taken_over(
+    api: httpx.AsyncClient, database: asyncpg.Pool
+) -> None:
+    body = {"objective": "audit pages"}
+    scoped = "owner:runs.portfolio:k-crashed"
+    await database.execute(
+        "INSERT INTO api_idempotency(scope_key, request_sha256, status_code, response_json, "
+        "state, claimed_at) VALUES($1, $2, 0, '{}'::jsonb, 'PENDING', now() - interval '1 hour')",
+        scoped,
+        security.request_digest(PortfolioRunRequest(**body).model_dump(mode="json")),
+    )
+    response = await api.post(
+        "/v1/runs/portfolio", json=body, headers={**auth(), "Idempotency-Key": "k-crashed"}
+    )
+    assert response.status_code == 202
+    assert (
+        await database.fetchval("SELECT state FROM api_idempotency WHERE scope_key=$1", scoped)
+        == "DONE"
+    )
+
+
+async def test_chunked_body_without_length_is_capped(api: httpx.AsyncClient) -> None:
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b'{"objective": "'
+        for _ in range(40):
+            yield b"x" * 8192
+        yield b'"}'
+
+    response = await api.post(
+        "/v1/runs/portfolio",
+        content=chunks(),
+        headers={**auth(), "content-type": "application/json"},
+    )
+    assert response.status_code == 413
+    assert api.started == []  # type: ignore[attr-defined]
+
+
+async def test_rate_limit_is_shared_through_the_database(
+    api: httpx.AsyncClient, database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("API_RATE_LIMIT_PER_MINUTE", "2")
+    get_settings.cache_clear()
+    await api.get("/v1/runs/abc", headers=auth())
+    # Another replica already used this principal's budget in the same window.
+    await database.execute("UPDATE api_rate_limits SET hits = hits + 5")
+    assert (await api.get("/v1/runs/abc", headers=auth())).status_code == 429
+
+
+async def test_retention_keeps_the_write_trail_and_bounds_the_rest(
+    database: asyncpg.Pool,
+) -> None:
+    from alexios_hermes_control_plane.services import retention
+
+    await database.execute(
+        "INSERT INTO api_audit_log(request_id, principal, method, route, status_code, "
+        "client_ip, at) "
+        "VALUES('old', 'owner', 'GET', '/v1/x', 200, '127.0.0.1', now() - interval '400 days'), "
+        "('new', 'owner', 'GET', '/v1/x', 200, '127.0.0.1', now())"
+    )
+    await database.execute(
+        "INSERT INTO api_idempotency(scope_key, request_sha256, status_code, response_json, state, "
+        "created_at) VALUES('done-old', 'x', 202, '{}', 'DONE', now() - interval '60 days'), "
+        "('pending-old', 'x', 0, '{}', 'PENDING', now() - interval '60 days')"
+    )
+    await database.execute(
+        "INSERT INTO api_rate_limits VALUES('principal:owner', now() - interval '2 days', 3)"
+    )
+    purged = await retention.purge()
+    assert purged["api_audit_log"] == 1 and purged["api_idempotency"] == 1
+    assert purged["api_rate_limits"] == 1
+    assert await database.fetchval("SELECT count(*) FROM api_audit_log") == 1
+    assert await database.fetchval("SELECT scope_key FROM api_idempotency") == "pending-old"

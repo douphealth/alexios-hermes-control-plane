@@ -22,6 +22,7 @@ _TABLES = (
     "control_flags",
     "write_authorizations",
     "api_idempotency",
+    "api_rate_limits",
     "api_audit_log",
     "autonomous_mutations",
     "runs",

@@ -127,6 +127,11 @@ class Settings(BaseSettings):
     # Production writes always require it.
     wordpress_staging_require_conditional_writes: bool = True
 
+    # Retention (services/retention.py). The write audit trail itself is never purged.
+    audit_retention_days: int = Field(default=365, ge=30, le=3650)
+    idempotency_retention_days: int = Field(default=30, ge=1, le=365)
+    backup_retention_days: int = Field(default=90, ge=14, le=3650)
+
     allow_production_writes: bool = Field(default=False)
 
     @field_validator("model_pricing_json")
