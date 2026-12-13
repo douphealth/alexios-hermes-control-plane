@@ -21,7 +21,6 @@ import os
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import timedelta
 
 from temporalio.client import Client
 
@@ -107,10 +106,9 @@ async def main(argv: list[str]) -> int:
     args = parse_args(argv)
     print(f"Temporal drain check: address={args.address} namespace={args.namespace}")
     try:
-        client = await Client.connect(
-            args.address, namespace=args.namespace, connect_timeout=timedelta(seconds=10)
-        )
-        snapshot = await collect(client)
+        # wait_for rather than connect_timeout: also runs on the older SDK of a deployed image.
+        client = await asyncio.wait_for(Client.connect(args.address, namespace=args.namespace), 15)
+        snapshot = await asyncio.wait_for(collect(client), 60)
     except Exception as exc:  # any failure to query means "unknown", never "drained"
         print(f"ERROR: cannot query Temporal: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
