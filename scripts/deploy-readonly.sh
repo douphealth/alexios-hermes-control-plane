@@ -26,6 +26,9 @@ set -a
 . "$ENV_FILE"
 set +a
 
+[[ -n "${TEMPORAL_DB_PASSWORD:-}" ]] \
+  || fail "TEMPORAL_DB_PASSWORD is required in $ENV_FILE (Temporal's PostgreSQL role; RUNBOOK section 2)"
+
 [[ "${ALLOW_PRODUCTION_WRITES:-false}" == "false" ]] || \
   fail "ALLOW_PRODUCTION_WRITES must remain false for this deployment"
 

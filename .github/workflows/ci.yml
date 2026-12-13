@@ -58,6 +58,16 @@ jobs:
           pytest -q -p no:cacheprovider -rs tests/test_write_safety.py tests/test_api_security.py \
             | tee db-tests.log
           ! grep -q "AHCP_TEST_DATABASE_URL is not set" db-tests.log
-      - run: docker compose config --quiet
+      - name: Compose files resolve (dummy secret, nothing started) and refuse a missing one
+        env:
+          TEMPORAL_DB_PASSWORD: ci-config-check-only
+        run: |
+          docker compose config --quiet
+          docker compose --profile legacy-temporal --profile tools config --quiet
+          if env -u TEMPORAL_DB_PASSWORD docker compose config --quiet 2>missing.log; then
+            echo "compose accepted a missing TEMPORAL_DB_PASSWORD"; exit 1
+          fi
+          grep -q "TEMPORAL_DB_PASSWORD must be set" missing.log
+          bash -n scripts/smoke_temporal_postgres.sh
       - name: Image builds from the hash-locked runtime lock
         run: docker build -t ahcp:ci .
