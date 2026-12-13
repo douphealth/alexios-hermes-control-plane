@@ -91,6 +91,7 @@ async def _implement(
 
 async def test_implementer_inherits_intervention_evidence(
     monkeypatch: "pytest.MonkeyPatch",
+    database: object,
 ) -> None:
     bare = _mutation("Better title").model_copy(update={"evidence_ids": []})
     result = await _implement(monkeypatch, [bare], ["e1", "e2"])
@@ -98,9 +99,17 @@ async def test_implementer_inherits_intervention_evidence(
     assert mutation["evidence_ids"] == ["e1", "e2"]
 
 
-async def test_implementer_rejections_are_not_retried(monkeypatch: "pytest.MonkeyPatch") -> None:
+async def test_implementer_rejections_are_not_retried(
+    monkeypatch: "pytest.MonkeyPatch", database: object
+) -> None:
     from temporalio.exceptions import ApplicationError
 
+    # Each case answers the same request differently; the gateway would (correctly) reuse the
+    # first validated answer for an identical request, so the request cache is off here.
+    monkeypatch.setenv("INFERENCE_CACHE_TTL_HOURS", "0")
+    from alexios_hermes_control_plane.config import get_settings
+
+    get_settings.cache_clear()
     moved = _mutation("Better title").model_copy(update={"target_url": "https://example.com/x/"})
     with pytest.raises(ApplicationError) as error:
         await _implement(monkeypatch, [moved], ["e1"])

@@ -55,6 +55,15 @@ class ModelRegistry:
                     ),
                     model,
                 )
+            if s.premium_review_enabled and s.premium_review_model:
+                self._targets["premium_reviewer"] = ModelTarget(
+                    OpenAIResponsesAdapter(
+                        api_key=s.openai_api_key,
+                        base_url=s.openai_base_url,
+                        reasoning_effort=s.premium_review_reasoning,
+                    ),
+                    s.premium_review_model,
+                )
 
         if s.glm_base_url and s.glm_api_key:
             self._targets["diagnostician"] = ModelTarget(

@@ -264,13 +264,21 @@ async def test_evidence_lineage_and_budget_state(
         )
     first = await ledger_prepare_analysis("a", "grow", "READ_ONLY", _context())
     assert first["evidence_stored"] == 1
-    assert first["budget"] == {"limit_usd": "1.0", "spent_usd": "0", "exhausted": False}
+    assert first["budget"] == {
+        "limit_usd": "1.0",
+        "spent_usd": "0",
+        "limit_tokens": None,
+        "spent_tokens": 0,
+        "exhausted": False,
+        "note": None,
+    }
     await database.execute(
         "INSERT INTO agent_results(run_id, agent, model, prompt_version, result_json, cost_usd)"
         " VALUES('a','strategist','m','p','{}'::jsonb, 1.25)"
     )
     second = await ledger_prepare_analysis("b", "grow", "READ_ONLY", _context())
     assert second["budget"]["exhausted"] is True
+    assert second["budget"]["note"].startswith("BUDGET_EXHAUSTED: model spend today 1.25")
     assert await database.fetchval("SELECT count(*) FROM evidence_items") == 1
     links = await database.fetch("SELECT run_id FROM run_evidence ORDER BY run_id")
     assert [r["run_id"] for r in links] == ["a", "b"]

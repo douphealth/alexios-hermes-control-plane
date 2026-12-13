@@ -27,6 +27,9 @@ _TABLES = (
     "autonomous_mutations",
     "runs",
     "evidence_items",
+    "inference_attempts",
+    "inference_cache",
+    "inference_flights",
 )
 
 
@@ -108,3 +111,13 @@ def _public_dns() -> Iterator[None]:
         yield
     finally:
         safe_http.set_resolver(safe_http.system_resolve)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_breakers() -> Iterator[None]:
+    """Circuit breakers are per process: no state leaks between tests."""
+    from alexios_hermes_control_plane.services import inference
+
+    inference.reset_breakers()
+    yield
+    inference.reset_breakers()

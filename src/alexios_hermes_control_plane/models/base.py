@@ -12,6 +12,7 @@ class Invocation[T: BaseModel]:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    cached_input_tokens: int | None = None
 
 
 class ModelAdapter[T: BaseModel](ABC):

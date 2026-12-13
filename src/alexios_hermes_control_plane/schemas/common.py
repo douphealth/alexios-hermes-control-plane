@@ -119,6 +119,18 @@ class PortfolioRunContext(StrictModel):
     feedback_memory: list[InterventionFeedbackItem] = Field(default_factory=list, max_length=50)
 
 
+class PremiumReviewDecision(StrictModel):
+    rank: int = Field(ge=1, le=3)
+    verdict: Literal["KEEP", "DROP"]
+    confidence_multiplier: float = Field(default=1.0, ge=0.5, le=1.0)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class PremiumReviewOutput(StrictModel):
+    decisions: list[PremiumReviewDecision] = Field(default_factory=list, max_length=3)
+    summary: str = Field(min_length=1, max_length=1000)
+
+
 class JudgeOutput(StrictModel):
     interventions: list[Intervention] = Field(default_factory=list, max_length=3)
 

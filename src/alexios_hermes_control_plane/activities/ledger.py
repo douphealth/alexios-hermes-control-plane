@@ -4,11 +4,13 @@ from typing import Any
 from temporalio import activity
 
 from alexios_hermes_control_plane import db
-from alexios_hermes_control_plane.config import get_settings
+from alexios_hermes_control_plane.config import Settings, get_settings
 from alexios_hermes_control_plane.models.registry import ModelRegistry
 from alexios_hermes_control_plane.prompts import PROMPT_VERSION
+from alexios_hermes_control_plane.services import inference
 from alexios_hermes_control_plane.services.fingerprint import analysis_fingerprint
 from alexios_hermes_control_plane.services.ledger import Ledger
+from alexios_hermes_control_plane.services.materiality import signature
 from alexios_hermes_control_plane.services.pricing import cost_usd, parse_pricing
 
 
@@ -62,36 +64,89 @@ async def ledger_record_feedback(
 async def ledger_prepare_analysis(
     run_id: str, objective: str, mode: str, context: dict[str, Any]
 ) -> dict[str, Any]:
-    """Fingerprint this run's model inputs and find an identical, fully successful analysis.
+    """Fingerprint this run's model inputs and find an analysis it may reuse, and check budgets.
 
-    The match is returned to the workflow, which reuses it explicitly (reused_from_run_id is
-    recorded on the run); nothing is reused when reuse is disabled or no clean match exists.
+    Reuse order: an earlier run with identical inputs (ANALYSIS_REUSE_MAX_AGE_HOURS), then an
+    original analysis whose evidence differs only immaterially from today's
+    (services/materiality.py, ANALYSIS_MATERIALITY_MAX_AGE_HOURS). The match is returned to the
+    workflow, which records reused_from_run_id and the basis in the run's notes; 0 disables
+    either kind of reuse.
     """
     settings = get_settings()
+    routing = ModelRegistry.shared(settings).routing()
     fingerprint = analysis_fingerprint(
         objective=objective,
         mode=mode,
         context=context,
         prompt_version=PROMPT_VERSION,
-        routing=ModelRegistry.shared(settings).routing(),
+        routing=routing,
+    )
+    material = signature(
+        objective=objective,
+        mode=mode,
+        context=context,
+        prompt_version=PROMPT_VERSION,
+        routing=routing,
     )
     ledger = await _get_ledger()
-    await ledger.set_fingerprint(run_id, fingerprint)
+    await ledger.set_fingerprint(run_id, fingerprint, material)
     stored = await ledger.store_evidence(run_id, list(context.get("evidence", [])))
     match = None
+    note = None
     if settings.analysis_reuse_max_age_hours > 0:
         match = await ledger.reusable_run(
             fingerprint, run_id, settings.analysis_reuse_max_age_hours
         )
-    budget: dict[str, Any] | None = None
-    if settings.model_daily_budget_usd is not None:
-        spent = await ledger.model_spend_today()
-        limit = Decimal(str(settings.model_daily_budget_usd))
-        budget = {"limit_usd": str(limit), "spent_usd": str(spent), "exhausted": spent >= limit}
+        if match:
+            note = (
+                f"REUSED_ANALYSIS: model inputs identical to run {match[0]} "
+                f"(fingerprint {fingerprint[:16]}); no model calls."
+            )
+    if match is None and settings.analysis_materiality_max_age_hours > 0:
+        near = await ledger.immaterial_match(
+            material, run_id, settings.analysis_materiality_max_age_hours
+        )
+        if near:
+            match = (near[0], near[1])
+            note = (
+                f"REUSED_ANALYSIS: evidence changed only immaterially since run {near[0]} "
+                "(totals and top-5 pages/queries within 20% or the absolute floors, positions "
+                "within 1-2, top-5 sets and technical/index state unchanged); no model calls."
+            )
+    budget = await _budget_state(settings)
     return {
         "fingerprint": fingerprint,
+        "material_fingerprint": material["context_hash"],
         "evidence_stored": stored,
         "reused_from_run_id": match[0] if match else None,
         "result": match[1] if match else None,
+        "reuse_note": note,
         "budget": budget,
+    }
+
+
+async def _budget_state(settings: Settings) -> dict[str, Any] | None:
+    """Today's charged model spend against the daily caps (reservations in flight included)."""
+    if settings.model_daily_budget_usd is None and settings.model_daily_token_budget is None:
+        return None
+    spend = await inference.spend_today()
+    notes = []
+    if settings.model_daily_budget_usd is not None:
+        limit = Decimal(str(settings.model_daily_budget_usd))
+        if Decimal(spend["usd"]) >= limit:
+            notes.append(f"model spend today {spend['usd']} USD >= limit {limit} USD")
+    tokens_limit = settings.model_daily_token_budget
+    if tokens_limit is not None and spend["tokens"] >= tokens_limit:
+        notes.append(f"model tokens today {spend['tokens']} >= limit {tokens_limit}")
+    return {
+        "limit_usd": (
+            str(settings.model_daily_budget_usd)
+            if settings.model_daily_budget_usd is not None
+            else None
+        ),
+        "spent_usd": spend["usd"],
+        "limit_tokens": settings.model_daily_token_budget,
+        "spent_tokens": spend["tokens"],
+        "exhausted": bool(notes),
+        "note": ("BUDGET_EXHAUSTED: " + "; ".join(notes) + "; no model calls.") if notes else None,
     }

@@ -2,18 +2,22 @@ import json
 from copy import deepcopy
 from typing import Any
 
+from pydantic import BaseModel
 from temporalio import activity
+from temporalio.exceptions import ApplicationError
 
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.models.registry import ModelRegistry
 from alexios_hermes_control_plane.prompts import PROMPT_VERSION, ROLE_PROMPTS, SPECIALIST_ROLES
 from alexios_hermes_control_plane.schemas.common import (
     AgentResult,
+    AgentStatus,
     JudgeOutput,
+    PremiumReviewOutput,
     SpecialistOutput,
     VerifierOutput,
 )
-from alexios_hermes_control_plane.services import grounding
+from alexios_hermes_control_plane.services import grounding, inference, premium_review
 
 _ROLE_ROW_LIMITS = {
     "diagnostician": 10,
@@ -116,6 +120,38 @@ def _eligible_specialist_results(
     return eligible
 
 
+async def _infer[T: BaseModel](
+    role: str, system: str, user: str, response_model: type[T], cache_key: str
+) -> inference.Outcome[T]:
+    """Every model call goes through the inference gateway (cache, breaker, single-flight,
+    budget reservation, accounting). A budget refusal is final for this activity attempt."""
+    try:
+        return await inference.invoke(
+            role,
+            system=system,
+            user=user,
+            response_model=response_model,
+            prompt_cache_key=cache_key,
+        )
+    except inference.InferenceRefused as exc:
+        raise ApplicationError(
+            f"INFERENCE_REFUSED: {exc.reason}", type="InferenceRefused", non_retryable=True
+        ) from exc
+
+
+def _not_invoked(agent: str) -> dict[str, Any]:
+    return {
+        "agent": agent,
+        "model": "not-invoked",
+        "prompt_version": PROMPT_VERSION,
+        "provider_request_id": None,
+        "latency_ms": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+    }
+
+
 def _force_unverified(output: SpecialistOutput) -> SpecialistOutput:
     """Specialists may propose findings, but only the independent verifier can ground them."""
     copied = output.model_copy(deep=True)
@@ -129,17 +165,25 @@ def _force_unverified(output: SpecialistOutput) -> SpecialistOutput:
 async def run_specialist(role: str, objective: str, context: dict[str, Any]) -> dict[str, Any]:
     if role not in SPECIALIST_ROLES:
         raise ValueError(f"Unsupported specialist role: {role}")
-    registry = ModelRegistry.shared(get_settings())
-    target = registry.get(role)
+    ModelRegistry.shared(get_settings()).get(role)  # unconfigured role: fail as before
     model_context = _compact_context_for_role(role, context)
-    invocation = await target.adapter.invoke_structured(
-        model=target.model,
-        system=ROLE_PROMPTS[role],
-        user=(f"Objective: {objective}\nContext JSON: {_compact_json(model_context)}"),
-        response_model=SpecialistOutput,
-        prompt_cache_key=f"ahcp:{role}:{PROMPT_VERSION}",
+    if role in _ROLE_EVIDENCE_KINDS and not model_context.get("evidence"):
+        # Deterministic route: nothing this role reads exists, so a call could only guess.
+        reason = f"ROUTED_SKIP: no {sorted(_ROLE_EVIDENCE_KINDS[role])} evidence for {role}"
+        await inference.record_skip(role, reason)
+        return AgentResult(
+            status=AgentStatus.NEEDS_DATA,
+            summary=reason,
+            **_not_invoked(role),
+        ).model_dump(mode="json")
+    outcome = await _infer(
+        role,
+        ROLE_PROMPTS[role],
+        f"Objective: {objective}\nContext JSON: {_compact_json(model_context)}",
+        SpecialistOutput,
+        f"ahcp:{role}:{PROMPT_VERSION}",
     )
-    typed_output = SpecialistOutput.model_validate(invocation.output)
+    typed_output = outcome.output
     output = _force_unverified(typed_output)
     namespaced = grounding.namespace_findings(
         role, [finding.model_dump(mode="json") for finding in output.findings]
@@ -151,15 +195,16 @@ async def run_specialist(role: str, objective: str, context: dict[str, Any]) -> 
     result = AgentResult(
         **output.model_dump(),
         agent=role,
-        model=target.model,
         prompt_version=PROMPT_VERSION,
-        provider_request_id=invocation.provider_request_id,
-        latency_ms=invocation.latency_ms,
-        input_tokens=invocation.input_tokens,
-        output_tokens=invocation.output_tokens,
-        total_tokens=invocation.total_tokens,
+        **_ledger_fields(outcome),
     )
     return result.model_dump(mode="json")
+
+
+def _ledger_fields(outcome: inference.Outcome[Any]) -> dict[str, Any]:
+    fields = outcome.telemetry()
+    fields.pop("inference")
+    return fields
 
 
 @activity.defn
@@ -167,32 +212,32 @@ async def run_verifier(
     objective: str, specialist_results: list[dict[str, Any]], context: dict[str, Any]
 ) -> dict[str, Any]:
     """Independent grounding check; returns verdicts without mutating findings."""
-    registry = ModelRegistry.shared(get_settings())
-    target = registry.get("verifier")
+    ModelRegistry.shared(get_settings()).get("verifier")
+    findings = sum(
+        len(item.get("findings") or [])
+        for item in specialist_results
+        if isinstance(item, dict) and isinstance(item.get("findings") or [], list)
+    )
+    if findings == 0:
+        await inference.record_skip("verifier", "ROUTED_SKIP: no findings to verify")
+        return {
+            "verifier_output": VerifierOutput(verdicts=[]).model_dump(mode="json"),
+            "telemetry": _not_invoked("verifier"),
+        }
     model_context = _compact_context_for_role("verifier", context)
-    invocation = await target.adapter.invoke_structured(
-        model=target.model,
-        system=ROLE_PROMPTS["verifier"],
-        user=(
+    outcome = await _infer(
+        "verifier",
+        ROLE_PROMPTS["verifier"],
+        (
             f"Objective: {objective}\n"
             f"Context JSON: {_compact_json(model_context)}\n"
             f"Specialist results: {_compact_json(specialist_results)}"
         ),
-        response_model=VerifierOutput,
-        prompt_cache_key=f"ahcp:verifier:{PROMPT_VERSION}",
+        VerifierOutput,
+        f"ahcp:verifier:{PROMPT_VERSION}",
     )
-    output = VerifierOutput.model_validate(invocation.output)
-    telemetry = {
-        "agent": "verifier",
-        "model": target.model,
-        "prompt_version": PROMPT_VERSION,
-        "provider_request_id": invocation.provider_request_id,
-        "latency_ms": invocation.latency_ms,
-        "input_tokens": invocation.input_tokens,
-        "output_tokens": invocation.output_tokens,
-        "total_tokens": invocation.total_tokens,
-    }
-    return {"verifier_output": output.model_dump(mode="json"), "telemetry": telemetry}
+    telemetry = {"agent": "verifier", "prompt_version": PROMPT_VERSION, **outcome.telemetry()}
+    return {"verifier_output": outcome.output.model_dump(mode="json"), "telemetry": telemetry}
 
 
 @activity.defn
@@ -217,33 +262,24 @@ async def run_judge(
         return {
             "judge_output": JudgeOutput(interventions=[]).model_dump(mode="json"),
             "grounding": {"accepted": 0, "rejected": [], "rejected_findings": rejected_findings},
-            "telemetry": {
-                "agent": "judge",
-                "model": "not-invoked",
-                "prompt_version": PROMPT_VERSION,
-                "provider_request_id": None,
-                "latency_ms": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-            },
+            "telemetry": _not_invoked("judge"),
+            "premium": {"invoked": False, "skip_reason": "NO_ELIGIBLE_FINDINGS"},
         }
 
-    registry = ModelRegistry.shared(get_settings())
-    target = registry.get("judge")
+    ModelRegistry.shared(get_settings()).get("judge")
     model_context = _compact_context_for_role("judge", context)
-    invocation = await target.adapter.invoke_structured(
-        model=target.model,
-        system=ROLE_PROMPTS["judge"],
-        user=(
+    outcome = await _infer(
+        "judge",
+        ROLE_PROMPTS["judge"],
+        (
             f"Objective: {objective}\n"
             f"Context JSON: {_compact_json(model_context)}\n"
             f"Eligible specialist results: {_compact_json(eligible_results)}"
         ),
-        response_model=JudgeOutput,
-        prompt_cache_key=f"ahcp:judge:{PROMPT_VERSION}",
+        JudgeOutput,
+        f"ahcp:judge:{PROMPT_VERSION}",
     )
-    judge_output = JudgeOutput.model_validate(invocation.output)
+    judge_output = outcome.output
     sites = context.get("sites", [])
     grounded = grounding.ground_interventions(
         judge_output.interventions,
@@ -264,17 +300,50 @@ async def run_judge(
         scored.append(intervention.model_copy(update={"decision_score": score}))
     ranked = sorted(scored, key=lambda item: item.decision_score or 0, reverse=True)
     reranked = [item.model_copy(update={"rank": index}) for index, item in enumerate(ranked, 1)]
+    final, premium = await _premium_review(objective, JudgeOutput(interventions=reranked), context)
     return {
-        "judge_output": JudgeOutput(interventions=reranked).model_dump(mode="json"),
+        "judge_output": final.model_dump(mode="json"),
         "grounding": {**grounded.summary(), "rejected_findings": rejected_findings},
-        "telemetry": {
-            "agent": "judge",
-            "model": target.model,
-            "prompt_version": PROMPT_VERSION,
-            "provider_request_id": invocation.provider_request_id,
-            "latency_ms": invocation.latency_ms,
-            "input_tokens": invocation.input_tokens,
-            "output_tokens": invocation.output_tokens,
-            "total_tokens": invocation.total_tokens,
-        },
+        "telemetry": {"agent": "judge", "prompt_version": PROMPT_VERSION, **outcome.telemetry()},
+        "premium": premium,
+    }
+
+
+async def _premium_review(
+    objective: str, judge_output: JudgeOutput, context: dict[str, Any]
+) -> tuple[JudgeOutput, dict[str, Any]]:
+    """Premium tier, only when justified. It can only drop or discount, so any failure or
+    refusal keeps the judge's ranking and is reported, never raised."""
+    settings = get_settings()
+    reasons = premium_review.escalation_reasons(judge_output, settings)
+    info: dict[str, Any] = {"invoked": False, "reasons": reasons}
+    if not settings.premium_review_enabled:
+        return judge_output, {**info, "skip_reason": "PREMIUM_DISABLED"}
+    if not reasons:
+        return judge_output, {**info, "skip_reason": "NO_ESCALATION_TRIGGER"}
+    if "premium_reviewer" not in ModelRegistry.shared(settings).configured_roles():
+        return judge_output, {**info, "skip_reason": "PREMIUM_NOT_CONFIGURED"}
+    try:
+        outcome = await inference.invoke(
+            "premium_reviewer",
+            system=premium_review.PROMPT,
+            user=premium_review.review_input(objective, judge_output, reasons, context, settings),
+            response_model=PremiumReviewOutput,
+            prompt_cache_key=f"ahcp:premium:{premium_review.PROMPT_VERSION}",
+        )
+        reviewed = premium_review.apply_review(judge_output, outcome.output)
+    except inference.InferenceRefused as exc:
+        return judge_output, {**info, "skip_reason": exc.reason}
+    except Exception as exc:  # noqa: BLE001 - reported; the judge's ranking stands
+        return judge_output, {
+            **info,
+            "skip_reason": "PREMIUM_REVIEW_FAILED",
+            "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+        }
+    return reviewed, {
+        **info,
+        "invoked": True,
+        "summary": outcome.output.summary,
+        "decisions": [d.model_dump(mode="json") for d in outcome.output.decisions],
+        **outcome.telemetry(),
     }

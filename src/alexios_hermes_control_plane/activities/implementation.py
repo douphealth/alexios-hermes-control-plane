@@ -13,6 +13,7 @@ from alexios_hermes_control_plane.schemas.execution import (
     WordPressMutation,
     WordPressSnapshot,
 )
+from alexios_hermes_control_plane.services import inference
 from alexios_hermes_control_plane.services.identity import same_resource
 
 _IMPLEMENTER_SYSTEM = """You are the guarded WordPress implementer for an autonomous
@@ -62,8 +63,11 @@ async def run_implementer(
 ) -> dict[str, Any]:
     intervention = Intervention.model_validate(intervention_payload)
     snapshot = WordPressSnapshot.model_validate(snapshot_payload)
-    registry = ModelRegistry.shared(get_settings())
-    target = registry.get("implementer")
+    ModelRegistry.shared(get_settings()).get("implementer")
+    allowed_evidence = set(intervention.evidence_ids)
+    if not allowed_evidence:
+        # Decided before any model call: nothing may be implemented from unevidenced work.
+        _reject("Intervention has no evidence; nothing may be implemented from it")
     user = json.dumps(
         {
             # Grounding metadata and version hashes are for the control plane, not the model.
@@ -79,17 +83,19 @@ async def run_implementer(
         },
         separators=(",", ":"),
     )
-    invocation = await target.adapter.invoke_structured(
-        model=target.model,
-        system=_IMPLEMENTER_SYSTEM,
-        user=user,
-        response_model=ImplementationPlan,
-        prompt_cache_key="ahcp:implementer:v1",
-    )
-    plan = ImplementationPlan.model_validate(invocation.output)
-    allowed_evidence = set(intervention.evidence_ids)
-    if not allowed_evidence:
-        _reject("Intervention has no evidence; nothing may be implemented from it")
+    try:
+        outcome = await inference.invoke(
+            "implementer",
+            system=_IMPLEMENTER_SYSTEM,
+            user=user,
+            response_model=ImplementationPlan,
+            prompt_cache_key="ahcp:implementer:v1",
+        )
+    except inference.InferenceRefused as exc:
+        raise ApplicationError(
+            f"INFERENCE_REFUSED: {exc.reason}", type="InferenceRefused", non_retryable=True
+        ) from exc
+    plan = outcome.output
     normalized_mutations: list[WordPressMutation] = []
     for mutation in plan.mutations:
         if mutation.site_id != snapshot.site_id:
@@ -113,11 +119,6 @@ async def run_implementer(
         "plan": plan.model_dump(mode="json"),
         "telemetry": {
             "agent": "implementer",
-            "model": target.model,
-            "provider_request_id": invocation.provider_request_id,
-            "latency_ms": invocation.latency_ms,
-            "input_tokens": invocation.input_tokens,
-            "output_tokens": invocation.output_tokens,
-            "total_tokens": invocation.total_tokens,
+            **outcome.telemetry(),
         },
     }

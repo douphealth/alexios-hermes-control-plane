@@ -27,6 +27,8 @@ class OpenAICompatibleAdapter[T: BaseModel](ModelAdapter[T]):
         self.api_key = api_key
         self.timeout = timeout
         self.max_tokens = max_tokens
+        # One schema-repair retry may follow an invalid answer: budgets reserve for both calls.
+        self.calls_per_invoke = 2
         self.reasoning_effort = reasoning_effort
 
     async def invoke_structured(

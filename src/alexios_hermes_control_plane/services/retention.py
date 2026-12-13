@@ -7,6 +7,9 @@
 * write_intents: rows are kept forever (who wrote what, when, under which authorization); only
   the stored pre-write content copy (backup_json) of resolved intents is dropped after
   BACKUP_RETENTION_DAYS (default 90). Hashes, states and details stay.
+* inference_attempts: kept AUDIT_RETENTION_DAYS (cost and routing history); open reservations
+  older than INFERENCE_STALE_RESERVATION_MINUTES are labelled ABANDONED (still charged);
+  expired inference_cache rows and inference_flights claims are deleted.
 Runs from the autonomous scheduler once a day (`ahcp-retention` runs it on demand).
 """
 
@@ -15,6 +18,7 @@ import logging
 
 from alexios_hermes_control_plane.config import Settings, get_settings
 from alexios_hermes_control_plane.db import pool
+from alexios_hermes_control_plane.services import inference
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +51,15 @@ async def purge(settings: Settings | None = None) -> dict[str, int]:
             settings.backup_retention_days,
             RESOLVED,
         )
+        attempts = await connection.execute(
+            "DELETE FROM inference_attempts WHERE created_at < now() - make_interval(days => $1) "
+            "AND state <> 'RESERVED'",
+            settings.audit_retention_days,
+        )
+    abandoned = await inference.reconcile(settings.inference_stale_reservation_minutes)
     result = {
+        "inference_attempts": _count(attempts),
+        "inference_abandoned": abandoned,
         "api_audit_log": _count(audit),
         "api_idempotency": _count(keys),
         "api_rate_limits": _count(windows),

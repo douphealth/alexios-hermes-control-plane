@@ -250,7 +250,9 @@ class PortfolioOptimizationWorkflow:
                     interventions=[],
                     specialist_results=[],
                     notes=[
-                        f"BUDGET_EXHAUSTED: model spend today {budget.get('spent_usd')} USD "
+                        str(budget.get("note"))
+                        if budget.get("note")
+                        else f"BUDGET_EXHAUSTED: model spend today {budget.get('spent_usd')} USD "
                         f">= limit {budget.get('limit_usd')} USD; no model calls."
                     ],
                 )
@@ -265,7 +267,9 @@ class PortfolioOptimizationWorkflow:
             ],
             reused_from_run_id=str(source),
             notes=[
-                f"REUSED_ANALYSIS: model inputs identical to run {source} "
+                str(prepared.get("reuse_note"))
+                if prepared.get("reuse_note")
+                else f"REUSED_ANALYSIS: model inputs identical to run {source} "
                 f"(fingerprint {str(prepared.get('fingerprint', ''))[:16]}); no model calls."
             ],
         )

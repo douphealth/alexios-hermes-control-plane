@@ -21,7 +21,13 @@ class OpenAIResponsesAdapter[T: BaseModel](ModelAdapter[T]):
         reasoning_effort: str = "medium",
         timeout: float = 180.0,
     ) -> None:
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
+        # Retries are explicit and bounded by the Temporal retry policy, and each one passes
+        # through the inference gateway's budget reservation: none hidden inside the SDK.
+        self.client = AsyncOpenAI(
+            api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0
+        )
+        self.base_url = base_url
+        self.timeout = timeout
         self.reasoning_effort = reasoning_effort
 
     async def invoke_structured(
@@ -55,4 +61,11 @@ class OpenAIResponsesAdapter[T: BaseModel](ModelAdapter[T]):
             input_tokens=getattr(usage, "input_tokens", None) if usage else None,
             output_tokens=getattr(usage, "output_tokens", None) if usage else None,
             total_tokens=getattr(usage, "total_tokens", None) if usage else None,
+            cached_input_tokens=_cached_tokens(usage),
         )
+
+
+def _cached_tokens(usage: object) -> int | None:
+    details = getattr(usage, "input_tokens_details", None) if usage else None
+    value = getattr(details, "cached_tokens", None) if details else None
+    return value if isinstance(value, int) else None

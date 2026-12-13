@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     gsc_final_lag_days: int = Field(default=3, ge=2, le=7)
     # Reuse an earlier run's analysis when its inputs were identical (0 disables).
     analysis_reuse_max_age_hours: int = Field(default=20, ge=0, le=168)
+    # Reuse an earlier run's analysis when the evidence changed only immaterially
+    # (services/materiality.py); 0 disables. An analysis is refreshed at least this often.
+    analysis_materiality_max_age_hours: int = Field(default=72, ge=0, le=168)
     gsc_max_sites_per_run: int = Field(default=12, ge=1, le=50)
 
     telegram_bot_token: str | None = None
@@ -100,6 +103,32 @@ class Settings(BaseSettings):
     model_pricing_json: str | None = None
     # Daily model spend cap in USD (UTC day), summed from priced calls; requires pricing.
     model_daily_budget_usd: float | None = Field(default=None, gt=0)
+    # Optional per-run USD cap and daily token cap (the token cap needs no pricing).
+    model_run_budget_usd: float | None = Field(default=None, gt=0)
+    model_daily_token_budget: int | None = Field(default=None, ge=1000)
+    # Output tokens reserved per call when the adapter has no explicit max_tokens.
+    model_output_token_reserve: int = Field(default=32000, ge=256, le=200000)
+    # Inference gateway (services/inference.py): request-level cache (0 disables, which also
+    # disables cross-process single-flight), circuit breaker and stale-reservation reconciliation.
+    inference_cache_ttl_hours: int = Field(default=24, ge=0, le=720)
+    inference_breaker_failures: int = Field(default=4, ge=1, le=50)
+    inference_breaker_cooldown_seconds: float = Field(default=120.0, ge=5.0, le=3600.0)
+    inference_stale_reservation_minutes: int = Field(default=30, ge=5, le=1440)
+
+    # Premium review (ported from PR #26): a scarce reviewer that may only drop an intervention or
+    # lower its confidence, called on deterministic triggers only, with hard 24h caps. Off unless
+    # PREMIUM_REVIEW_ENABLED=true and PREMIUM_REVIEW_MODEL names a model the operator has priced.
+    premium_review_enabled: bool = False
+    premium_review_model: str | None = None
+    premium_review_reasoning: str = "low"
+    premium_review_max_calls_24h: int = Field(default=2, ge=0, le=24)
+    premium_review_max_tokens_24h: int = Field(default=80000, ge=1000, le=10_000_000)
+    premium_ambiguity_score_gap: float = Field(default=6.0, ge=0.0, le=100.0)
+    premium_low_confidence_threshold: float = Field(default=0.78, ge=0.0, le=1.0)
+    premium_high_impact_threshold: int = Field(default=8, ge=0, le=10)
+    premium_high_revenue_threshold: int = Field(default=8, ge=0, le=10)
+    premium_max_evidence_items: int = Field(default=8, ge=1, le=30)
+    premium_evidence_row_limit: int = Field(default=4, ge=1, le=20)
 
     # Cross-engine coordination (services/coordination.py): sibling engines' published claims.
     coordination_enabled: bool = True
@@ -197,10 +226,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def budget_requires_pricing(self) -> "Settings":
-        if self.model_daily_budget_usd is not None and not self.model_pricing_json:
+        usd_budget = (
+            self.model_daily_budget_usd is not None or self.model_run_budget_usd is not None
+        )
+        if usd_budget and not self.model_pricing_json:
             raise ValueError(
-                "MODEL_DAILY_BUDGET_USD needs MODEL_PRICING_JSON: unpriced spend cannot be capped"
+                "MODEL_DAILY_BUDGET_USD/MODEL_RUN_BUDGET_USD need MODEL_PRICING_JSON: "
+                "unpriced spend cannot be capped"
             )
+        if self.premium_review_enabled and not self.premium_review_model:
+            raise ValueError("PREMIUM_REVIEW_ENABLED needs PREMIUM_REVIEW_MODEL")
         return self
 
     def assert_autonomous_write_safety(self) -> None:

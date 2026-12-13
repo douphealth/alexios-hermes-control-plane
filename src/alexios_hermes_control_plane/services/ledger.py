@@ -102,12 +102,58 @@ class Ledger:
         )
         return row["run_id"] if row else None
 
-    async def set_fingerprint(self, run_id: str, fingerprint: str) -> None:
+    async def set_fingerprint(
+        self, run_id: str, fingerprint: str, material: dict[str, Any] | None = None
+    ) -> None:
+        """Store the exact fingerprint and the materiality signature (whose context_hash is
+        indexed as material_fingerprint)."""
         await self.connect()
         assert self._pool is not None
         await self._pool.execute(
-            "UPDATE runs SET input_fingerprint=$2 WHERE run_id=$1", run_id, fingerprint
+            "UPDATE runs SET input_fingerprint=$2, material_fingerprint=$3, "
+            "material_signature=$4::jsonb WHERE run_id=$1",
+            run_id,
+            fingerprint,
+            material.get("context_hash") if material else None,
+            json.dumps(material) if material else None,
         )
+
+    async def immaterial_match(
+        self, material: dict[str, Any], exclude_run_id: str, max_age_hours: int
+    ) -> tuple[str, dict[str, Any], list[str]] | None:
+        """Latest clean original analysis with the same context whose evidence differs from
+        `material` only immaterially (services/materiality.py). Returns (run_id, result, [])."""
+        from alexios_hermes_control_plane.services.materiality import material_changes
+
+        await self.connect()
+        assert self._pool is not None
+        rows = await self._pool.fetch(
+            """
+            SELECT run_id, result_json, material_signature
+            FROM runs
+            WHERE material_fingerprint = $1
+              AND run_id <> $2
+              AND status IN ('DONE', 'NEEDS_VERIFICATION_OR_DATA')
+              AND result_json IS NOT NULL
+              AND material_signature IS NOT NULL
+              AND completed_at > now() - make_interval(hours => $3)
+            ORDER BY completed_at DESC
+            LIMIT 5
+            """,
+            material.get("context_hash"),
+            exclude_run_id,
+            max_age_hours,
+        )
+        for row in rows:
+            result = row["result_json"]
+            result = result if isinstance(result, dict) else json.loads(result)
+            if not _reusable(result):
+                continue
+            stored = row["material_signature"]
+            stored = stored if isinstance(stored, dict) else json.loads(stored)
+            if not material_changes(stored, material):
+                return str(row["run_id"]), result, []
+        return None
 
     async def store_evidence(self, run_id: str, items: list[dict[str, Any]]) -> int:
         """Persist the run's evidence (deduplicated by content-addressed id) and link it."""
@@ -156,7 +202,8 @@ class Ledger:
     async def reusable_run(
         self, fingerprint: str, exclude_run_id: str, max_age_hours: int
     ) -> tuple[str, dict[str, Any]] | None:
-        """Latest completed run that saw identical inputs, if every agent in it succeeded."""
+        """Latest completed run that saw identical inputs, if no agent in it failed: each
+        succeeded or was deterministically routed around (NEEDS_DATA, never invoked)."""
         await self.connect()
         assert self._pool is not None
         rows = await self._pool.fetch(
@@ -178,14 +225,8 @@ class Ledger:
         for row in rows:
             result = row["result_json"]
             result = result if isinstance(result, dict) else json.loads(result)
-            if result.get("reused_from_run_id"):
-                continue  # reuse only original analyses, never a copy of a copy
-            agents = result.get("specialist_results") or []
-            if not agents:
-                continue
-            if any(str(item.get("status")) != "SUCCESS" for item in agents):
-                continue
-            return str(row["run_id"]), result
+            if _reusable(result):
+                return str(row["run_id"]), result
         return None
 
     async def recent_runs(self, limit: int) -> list[dict[str, Any]]:
@@ -252,6 +293,22 @@ class Ledger:
             verdict,
             outcome_note,
         )
+
+
+def _reusable(result: dict[str, Any]) -> bool:
+    """Only original analyses (never a copy of a copy) in which no agent failed."""
+    if result.get("reused_from_run_id"):
+        return False
+    agents = result.get("specialist_results") or []
+    return bool(agents) and all(_clean_agent(item) for item in agents)
+
+
+def _clean_agent(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    status = str(item.get("status"))
+    routed = status == "NEEDS_DATA" and item.get("model") == "not-invoked"
+    return status == "SUCCESS" or routed
 
 
 def _int_or_none(value: object) -> int | None:
