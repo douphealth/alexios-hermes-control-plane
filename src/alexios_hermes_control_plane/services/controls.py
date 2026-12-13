@@ -163,7 +163,9 @@ async def list_intents(state: str | None, limit: int) -> list[dict[str, Any]]:
     rows = await connection_pool.fetch(
         """
         SELECT mutation_id, workflow_id, mode, site_id, canonical_url, field, state, detail,
-               fencing_token, authorization_id, attempts, created_at, updated_at
+               fencing_token, authorization_id, attempts, created_at, updated_at,
+               post_id, before_sha256, intended_sha256, conditional_write,
+               change_lock_site, change_lock_seq, change_lock_released_at
         FROM write_intents WHERE ($1::text IS NULL OR state=$1)
         ORDER BY updated_at DESC LIMIT $2
         """,
