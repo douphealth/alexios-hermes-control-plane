@@ -86,3 +86,32 @@ One line per verified fact or decision; newest last. No secrets.
 - Not done / owner decisions: merge to main and deploy; enabling production writes; secrets found
   in hermes-config-001 MEMORY.md (report only, untouched); GA4/Bing/backlink/GrowthPilot evidence
   need verified contracts.
+
+## Final production completion pass (verified 2026-12-12/13)
+- Write path (83f1705, 394ee3a, 3ef08cf): AXIOM cross-agent lock + PG reservation, final-boundary
+  re-check, conditional POST (`X-Hermes-If-Match`, hermes-cw mu-plugin answers 412 on mismatch),
+  field-level verified rollback. Staging acceptance on a real WordPress: 7/7 PASS on the final code.
+- Temporal on PostgreSQL (9ae0587) with drain check, cutover and rollback docs; live smoke (6da65a8).
+- P0 API/outbound: SSRF guard (1300b57); transactional idempotency, streamed body cap, PG-shared
+  rate limits, retention (4f96fa1); credential isolation `.env.worker`/`.env.api` (81af8d4).
+- Inference gateway (9470f66): cache, breaker, PG single-flight, advisory-lock budget reservation,
+  every attempt in `inference_attempts`; fails closed without pricing for USD budgets.
+- Measured on real GSC history, 9 sites x 35 days: model calls 175 -> 105 (-40.0%); with GA4/Bing
+  export evidence 175 -> 115 (-34.3%). Target 70-90% NOT met; per-site incremental analysis is the
+  measured path to ~67-70% (BENCHMARKS.md).
+- Growth pathways (71f174b): deterministic RECOVERY/GROWTH/MONETIZATION detectors before any model;
+  missing GSC does not block RECOVERY; lifecycle DISCOVERED -> LEARNED driven by ledger outcomes;
+  learning report separates execution from impact (7/14/28-day windows, 90% t-intervals, n >= 5;
+  no matched control or holdout).
+- Integration probes (096821b): VERIFIED only after a real authenticated read; a live run here:
+  postgres, staging WordPress, GA4 and Bing exports VERIFIED; GSC, AXIOM, Index Engine, Telegram
+  NOT_CONFIGURED in the sandbox; models UNVERIFIED (no attempts).
+- Console (/console, 5 workspaces, cookie sessions + CSRF + Origin, strict CSP): browser suite 29/29
+  desktop + iPhone 13. CI caught a 1 px overflow at 360 px with DejaVu Sans; fixed (ccfd0df).
+- Worker SIGTERM (8777043): before, `docker stop` took 10.1 s and exit 137 (SIGKILL mid-activity);
+  after, 0.3 s, exit 0, in-flight activities drained. Interruption test on a real dev server.
+- Backup/restore drill (scripts/backup_restore_check.py): 8/8 PASS locally and in CI.
+- Security: pip-audit clean (runtime + dev locks); grype 0.122.1 (DB 2026-12-13) on the image:
+  Critical/High with a fix available 0 (were 23 High); 3 Critical remain, Debian wont-fix.
+- Credential exposure: 2 WordPress application passwords were in hermes-config-001 MEMORY files;
+  redacted on that repo's branch (3ad53a1). Rotation and history purge are owner actions.
