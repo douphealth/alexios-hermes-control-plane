@@ -10,9 +10,14 @@ when nothing meaningful moved. Two pieces decide reuse instead:
 2. signature comparison against the run that would be reused (always an original analysis, so
    drift accumulates against it and cannot creep through a chain of reuses). Material when:
    - property totals: clicks or impressions moved by more than REL (20%) and more than an absolute
-     floor (clicks 20, impressions 300), or average position moved by more than 1.0;
-   - top pages / top queries: the set of the top 5 by clicks changed, or one of them moved by more
-     than REL and the absolute floor, or its position by more than 2.0;
+     floor (clicks 20, impressions 300), or average position moved by more than
+     max(1.0, 10% of the old position);
+   - top pages / top queries: the set of the top 5 by clicks among rows with at least 5 clicks
+     changed, or one of them moved by more than REL and the absolute floor, or its position by
+     more than max(2.0, 10% of the old position);
+   - noise floors: a position change counts only when both windows have at least 100 impressions
+     (an average over fewer impressions swings by whole pages on a single query), and the
+     relative position limit reflects how flat click-through is beyond the first page;
    - technical_health, index_health and any other kind: any change to the payload outside
      volatile fields (timestamps, ages, latencies). Crawl, status, robots, sitemap and index
      changes are always material.
@@ -25,12 +30,15 @@ import json
 import re
 from typing import Any
 
-MATERIALITY_VERSION = "materiality-v2"
+MATERIALITY_VERSION = "materiality-v3"
 TOP_N = 5
 REL = 0.20
 FLOOR = {"clicks": 20.0, "impressions": 300.0}
 POSITION_TOTAL = 1.0
 POSITION_ROW = 2.0
+POSITION_REL = 0.10
+MIN_IMPRESSIONS_FOR_POSITION = 100.0
+MIN_CLICKS_FOR_TOP = 5.0
 _VOLATILE = frozenset(
     {
         "observed_at",
@@ -83,7 +91,11 @@ def _item_signature(item: dict[str, Any]) -> dict[str, Any]:
         return {"type": "totals", "current": _metrics(payload.get("current"))}
     if kind in ("top_pages", "top_queries"):
         key = "page" if kind == "top_pages" else "query"
-        rows = [row for row in payload.get("rows") or [] if isinstance(row, dict)]
+        rows = [
+            row
+            for row in payload.get("rows") or []
+            if isinstance(row, dict) and (_num(row.get("clicks")) or 0.0) >= MIN_CLICKS_FOR_TOP
+        ]
         top = sorted(rows, key=lambda r: (-(_num(r.get("clicks")) or 0.0), str(r.get(key))))
         return {"type": "rows", "top": {str(row.get(key)): _metrics(row) for row in top[:TOP_N]}}
     return {"type": "exact", "digest": _digest(_strip(payload))}
@@ -136,8 +148,12 @@ def _metric_changes(
         if _moved(old.get(name), new.get(name), floor)
     ]
     before, after = old.get("position"), new.get("position")
-    if (before is None) != (after is None) or (
-        before is not None and after is not None and abs(after - before) > limit
+    seen = min(old.get("impressions") or 0.0, new.get("impressions") or 0.0)
+    if (
+        before is not None
+        and after is not None
+        and seen >= MIN_IMPRESSIONS_FOR_POSITION
+        and abs(after - before) > max(limit, POSITION_REL * before)
     ):
         reasons.append(f"{label} position {before} -> {after}")
     return reasons

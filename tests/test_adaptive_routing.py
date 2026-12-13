@@ -309,3 +309,22 @@ def test_small_counts_need_an_absolute_move() -> None:
     small = _context(clicks=10)
     assert _changes(small, _context(clicks=25)) == []  # +150% but only 15 clicks
     assert _changes(small, _context(clicks=40)) != []
+
+
+def test_position_noise_floors() -> None:
+    base = _context()
+    few = copy.deepcopy(base)
+    few["evidence"][0]["payload"]["current"]["impressions"] = 40
+    jumpy = copy.deepcopy(few)
+    jumpy["evidence"][0]["payload"]["current"]["position"] = 4.0  # 12.4 -> 4.0 on 40 impressions
+    assert _changes(few, jumpy) == []
+    deep = copy.deepcopy(base)
+    deep["evidence"][0]["payload"]["current"]["position"] = 50.0
+    drift = copy.deepcopy(deep)
+    drift["evidence"][0]["payload"]["current"]["position"] = 53.0  # within 10% at position 50
+    assert _changes(deep, drift) == []
+    slide = copy.deepcopy(base)
+    slide["evidence"][0]["payload"]["current"]["position"] = 14.0  # 12.4 -> 14.0 on 50k imps
+    assert _changes(base, slide) == [
+        "gearuptofit.com|search_performance_summary position 12.4 -> 14.0"
+    ]
