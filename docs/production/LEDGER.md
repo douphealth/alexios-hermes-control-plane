@@ -97,8 +97,8 @@ One line per verified fact or decision; newest last. No secrets.
 - Inference gateway (9470f66): cache, breaker, PG single-flight, advisory-lock budget reservation,
   every attempt in `inference_attempts`; fails closed without pricing for USD budgets.
 - Measured on real GSC history, 9 sites x 35 days: model calls 175 -> 105 (-40.0%); with GA4/Bing
-  export evidence 175 -> 115 (-34.3%). Target 70-90% NOT met; per-site incremental analysis is the
-  measured path to ~67-70% (BENCHMARKS.md).
+  export evidence 175 -> 115 (-34.3%). Target 70-90% NOT met. Not implemented: re-analysing only
+  sites whose own evidence changed would cut site-analyses 315 -> 95 (-69.8%) at 72h (BENCHMARKS.md).
 - Growth pathways (71f174b): deterministic RECOVERY/GROWTH/MONETIZATION detectors before any model;
   missing GSC does not block RECOVERY; lifecycle DISCOVERED -> LEARNED driven by ledger outcomes;
   learning report separates execution from impact (7/14/28-day windows, 90% t-intervals, n >= 5;
