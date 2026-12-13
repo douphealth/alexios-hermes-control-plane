@@ -292,6 +292,7 @@ button:disabled {
 
 .action-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
   margin-top: 0.5rem;
 }
@@ -349,6 +350,7 @@ th, td {
 
 .metrics {
   font-size: 0.875rem;
+  table-layout: fixed;
 }
 
 .metrics th, .metrics td {
@@ -356,6 +358,7 @@ th, td {
   padding: 0.25rem 0.3rem;
 }
 
+.metrics th,
 .metrics td {
   overflow-wrap: anywhere;
 }
@@ -396,6 +399,8 @@ th, td {
 .rtable tbody th > *,
 .rtable tbody td > * {
   grid-column: 2;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .windows {
