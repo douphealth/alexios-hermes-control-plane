@@ -41,7 +41,7 @@ from temporalio.client import (
 from temporalio.service import RPCError, RPCStatusCode
 
 from alexios_hermes_control_plane.config import Settings, get_settings
-from alexios_hermes_control_plane.services import retention
+from alexios_hermes_control_plane.services import integration_probes, retention
 from alexios_hermes_control_plane.workflows.autonomous import AutonomousGrowthWorkflow
 from alexios_hermes_control_plane.workflows.measurement import OutcomeMeasurementWorkflow
 
@@ -228,7 +228,18 @@ async def main() -> None:
     )
     client: Client | None = None
     last_purge = 0.0
+    last_probe = 0.0
     while True:
+        if time.monotonic() - last_probe > integration_probes.PROBE_SECONDS:
+            try:
+                results = await integration_probes.run_all(settings)
+                last_probe = time.monotonic()
+                logger.info(
+                    "integration probes %s",
+                    {r["integration"] + "/" + r["scope"]: r["status"] for r in results},
+                )
+            except Exception:
+                logger.exception("integration probes failed; retried next pass")
         if time.monotonic() - last_purge > PURGE_SECONDS:
             try:
                 await retention.purge(settings)
