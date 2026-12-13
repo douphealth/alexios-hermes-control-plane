@@ -32,7 +32,7 @@
     writesError: null,
     detailId: null,
     busy: false,
-    again: false,
+    again: null,
   };
   let formSeq = 0;
 
@@ -313,11 +313,10 @@
   async function refresh(announceDone) {
     if (!state.session) return;
     if (state.busy) {
-      state.again = true;
+      state.again = { announce: Boolean(announceDone || (state.again && state.again.announce)) };
       return;
     }
     state.busy = true;
-    state.again = false;
     const button = $('refresh');
     button.disabled = true;
     if (announceDone) announce('Refreshing…');
@@ -344,7 +343,9 @@
       state.busy = false;
       button.disabled = false;
     }
-    if (state.again) await refresh(false);
+    const queued = state.again;
+    state.again = null;
+    if (queued) await refresh(queued.announce);
   }
 
   function render() {
@@ -521,7 +522,7 @@
       fill('approvals', muted('No opportunity is waiting for a decision.'));
       return;
     }
-    fill('approvals', h('ul', { class: 'plain approvals' }, items.map((o) => h('li', { class: 'approval' },
+    fill('approvals', h('ul', { class: 'plain approvals' }, items.map((o) => h('li', { class: 'approval', 'data-opportunity': o.opportunity_id },
       h('div', null, oppLine(o)),
       (o.reason_codes || []).length ? h('p', { class: 'muted' }, `Reasons: ${o.reason_codes.join(', ')}`) : null,
       decisionForm(o)))));
@@ -753,13 +754,19 @@
     renderWrites(s);
   }
 
+  // A SHA-256 shown by its first 12 hex characters; the full value is in the title.
+  function hash(value) {
+    if (!value) return missing('not recorded');
+    return h('code', { class: 'hash', title: value }, value.length > 12 ? `${value.slice(0, 12)}…` : value);
+  }
+
   function hashPair(before, after) {
-    return [h('span', { class: 'muted' }, 'before '), before ? h('code', { class: 'hash' }, before) : missing('not recorded'),
-      h('br'), h('span', { class: 'muted' }, 'intended '), after ? h('code', { class: 'hash' }, after) : missing('not recorded')];
+    return [h('span', { class: 'muted' }, 'SHA-256 before '), hash(before), h('br'),
+      h('span', { class: 'muted' }, 'intended '), hash(after)];
   }
 
   function changeLock(w) {
-    if (w.change_lock_seq === null || w.change_lock_seq === undefined) return missing('No change lock recorded');
+    if (w.change_lock_seq === null || w.change_lock_seq === undefined) return missing('none recorded');
     return [`${w.change_lock_site || 'site'} #${w.change_lock_seq}`, h('br'),
       w.change_lock_released_at ? `released ${fmtTime(w.change_lock_released_at)}` : h('strong', null, 'held (not released)')];
   }
@@ -804,20 +811,20 @@
     const canWrite = has(CONTROLS_WRITE);
     const table = h('table', { class: 'rtable writes' },
       h('caption', { class: 'sr-only' }, 'Write intents'),
-      h('thead', null, h('tr', null, ['Mutation', 'State', 'Target', 'Type', 'Hashes', 'Change lock', 'Detail',
-        'Updated', 'Resolve'].map((t) => h('th', { scope: 'col' }, t)))),
+      h('thead', null, h('tr', null, ['Mutation', 'State', 'Target and type', 'Hashes and change lock', 'Detail',
+        'Resolve'].map((t) => h('th', { scope: 'col' }, t)))),
       h('tbody', null, state.writes.map((w) => h('tr', { 'data-mutation': w.mutation_id },
         rowHead('Mutation', h('code', null, w.mutation_id), h('br'),
-          h('span', { class: 'muted' }, `${w.mode} · ${w.workflow_id}`)),
+          h('span', { class: 'muted' }, `${w.mode} · ${w.workflow_id}`), h('br'),
+          h('span', { class: 'muted' }, 'updated '), timeEl(w.updated_at),
+          h('span', { class: 'muted' }, ` · ${w.attempts} attempt(s)`)),
         td('State', badge(w.state, unresolved.has(w.state) ? 'bad' : 'neutral')),
-        td('Target', w.site_id, h('br'), h('span', { class: 'muted wrap' }, w.canonical_url),
+        td('Target and type', h('strong', null, String(w.field || '').toUpperCase()), ` on ${w.site_id}`, h('br'),
+          h('span', { class: 'muted wrap' }, w.canonical_url),
           w.post_id !== null && w.post_id !== undefined ? h('span', { class: 'muted' }, ` (post ${w.post_id})`) : null),
-        td('Type', String(w.field || '').toUpperCase()),
-        td('Hashes', hashPair(w.before_sha256, w.intended_sha256)),
-        td('Change lock', changeLock(w)),
+        td('Hashes and change lock', hashPair(w.before_sha256, w.intended_sha256), h('br'),
+          h('span', { class: 'muted' }, 'change lock '), changeLock(w)),
         td('Detail', w.detail ? h('span', { class: 'wrap' }, w.detail) : missing('none')),
-        td('Updated', timeEl(w.updated_at), h('br'),
-          h('span', { class: 'muted' }, `${w.attempts} attempt(s)`)),
         td('Resolve', unresolved.has(w.state)
           ? (canWrite ? resolveForm(w) : scopeNote(CONTROLS_WRITE, 'resolve writes'))
           : h('span', { class: 'muted' }, 'Settled'))))));
@@ -867,8 +874,8 @@
     const m = s.model_spend;
     fill('inference', dl([
       ['Calls made', String(m.calls)],
-      ['Calls avoided (cache, shared, skipped)', String(m.avoided)],
-      ['Calls refused (budget or breaker)', String(m.refused)],
+      ['Calls avoided (cache, shared result, routed without a model)', String(m.avoided)],
+      ['Calls refused (budget, cap or circuit breaker)', String(m.refused)],
       ['Calls failed', String(m.failed)],
       ['Tokens charged', String(m.tokens)],
     ]), muted('Counted from the inference ledger since 00:00 UTC.'));

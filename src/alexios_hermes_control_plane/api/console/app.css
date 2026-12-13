@@ -37,6 +37,14 @@ body {
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 1rem;
   line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+/* Long values (URLs, ids, hashes, free text) may break anywhere; labels and badges never. */
+.wrap,
+code,
+.pairs dd,
+.plain > li {
   overflow-wrap: anywhere;
 }
 
@@ -135,6 +143,7 @@ select {
 
 button {
   cursor: pointer;
+  overflow-wrap: normal;
   border: 1px solid var(--accent);
   background: var(--accent);
   color: #ffffff;
@@ -251,6 +260,8 @@ button:disabled {
 
 .badge {
   display: inline-block;
+  white-space: nowrap;
+  overflow-wrap: normal;
   font-size: 0.8rem;
   font-weight: 700;
   letter-spacing: 0.02em;
@@ -311,7 +322,7 @@ button:disabled {
 .history { padding-left: 1.25rem; }
 .history li { margin-bottom: 0.4rem; }
 
-.hash { word-break: break-all; }
+.hash { white-space: nowrap; overflow-wrap: normal; }
 
 .sr-only {
   position: absolute;
@@ -336,9 +347,17 @@ th, td {
   padding: 0.4rem 0.5rem;
 }
 
+.metrics {
+  font-size: 0.875rem;
+}
+
 .metrics th, .metrics td {
   border-top: 1px solid var(--line);
-  padding: 0.25rem 0.4rem;
+  padding: 0.25rem 0.3rem;
+}
+
+.metrics td {
+  overflow-wrap: anywhere;
 }
 
 .metrics thead th { border-top: 0; }
@@ -361,6 +380,10 @@ th, td {
   grid-template-columns: minmax(0, 7.5rem) minmax(0, 1fr);
   gap: 0.5rem;
   border-top: 1px solid var(--bg);
+}
+
+.rtable tbody th {
+  font-weight: normal;
 }
 
 .rtable tbody th::before,
@@ -413,7 +436,8 @@ th, td {
   .rtable thead { display: table-header-group; }
   .rtable thead th {
     border-bottom: 2px solid var(--line);
-    font-size: 0.9rem;
+    font-size: 0.85rem;
+    overflow-wrap: normal;
   }
   .rtable tbody tr {
     display: table-row;
@@ -430,4 +454,5 @@ th, td {
   .rtable tbody td::before { content: none; }
   .rtable .num { white-space: nowrap; }
   .rtable .action-form { min-width: 12rem; }
+  .writes td[data-label="Detail"] { min-width: 12rem; }
 }
