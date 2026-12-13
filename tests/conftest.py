@@ -91,3 +91,19 @@ def axiom(monkeypatch: pytest.MonkeyPatch) -> Iterator[object]:
     finally:
         server.shutdown()
         get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _public_dns() -> Iterator[None]:
+    """Hermetic name resolution: every host resolves to a public documentation-range address
+    unless a test installs its own resolver (services/safe_http.set_resolver)."""
+    from alexios_hermes_control_plane.services import safe_http
+
+    async def resolve(host: str, port: int) -> list[str]:
+        return ["93.184.215.14"]
+
+    safe_http.set_resolver(resolve)
+    try:
+        yield
+    finally:
+        safe_http.set_resolver(safe_http.system_resolve)

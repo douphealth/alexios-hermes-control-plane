@@ -18,10 +18,12 @@ from urllib.robotparser import RobotFileParser
 import httpx
 from temporalio import activity
 
+from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.schemas.common import Evidence
 from alexios_hermes_control_plane.services.http import shared_client
 from alexios_hermes_control_plane.services.identity import same_resource, site_key
 from alexios_hermes_control_plane.services.page_signals import fetch_signals
+from alexios_hermes_control_plane.services.safe_http import OutboundRefused, fetch, registered_hosts
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_SITEMAPS = 5
@@ -37,14 +39,26 @@ def _evidence_id(site_id: str, payload: str) -> str:
     return "tech_" + hashlib.sha256(f"{site_id}|{payload}".encode()).hexdigest()[:24]
 
 
-async def _get_text(client: httpx.AsyncClient, url: str) -> tuple[int | None, str, str | None]:
-    """(status, body capped at MAX_BYTES, error). Follows no redirects (reported, not hidden)."""
+async def _get_text(
+    client: httpx.AsyncClient, url: str, allowed_hosts: frozenset[str] | None = None
+) -> tuple[int | None, str, str | None]:
+    """(status, body streamed and capped at MAX_BYTES, error). Follows no redirects (reported,
+    not hidden); only registered hosts on public addresses are requested (services/safe_http)."""
+    hosts = allowed_hosts if allowed_hosts is not None else registered_hosts(get_settings())
     try:
-        response = await client.get(url, follow_redirects=False)
+        result = await fetch(
+            client,
+            url,
+            allowed_hosts=hosts,
+            max_bytes=MAX_BYTES,
+            max_redirects=0,
+            redirect_limit_error=False,
+        )
+    except OutboundRefused as exc:
+        return None, "", f"OUTBOUND_REFUSED:{exc.reason}"
     except httpx.HTTPError as exc:
         return None, "", f"{type(exc).__name__}: {str(exc)[:200]}"
-    body = response.content[:MAX_BYTES].decode(response.encoding or "utf-8", "replace")
-    return response.status_code, body, None
+    return result.status, result.text(), None
 
 
 def parse_sitemap(xml: str, base: str) -> tuple[list[str], list[tuple[str, str]]]:
@@ -93,8 +107,10 @@ def _issues(signals: dict[str, Any], url: str, *, in_sitemap: bool) -> list[str]
 
 
 async def _site_probe(client: httpx.AsyncClient, base: str) -> dict[str, Any]:
+    # The registry's hosts plus the site being probed (it comes from the registry too).
+    hosts = registered_hosts(get_settings(), extra=[urlsplit(base).hostname or ""])
     robots_url = base + "/robots.txt"
-    robots_status, robots_body, robots_error = await _get_text(client, robots_url)
+    robots_status, robots_body, robots_error = await _get_text(client, robots_url, hosts)
     parser = RobotFileParser()
     parser.parse(robots_body.splitlines() if robots_status == 200 else [])
     declared = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", robots_body) if robots_status == 200 else []
@@ -107,7 +123,7 @@ async def _site_probe(client: httpx.AsyncClient, base: str) -> dict[str, Any]:
         if sitemap in seen:
             continue
         seen.add(sitemap)
-        status, body, error = await _get_text(client, sitemap)
+        status, body, error = await _get_text(client, sitemap, hosts)
         children, urls = parse_sitemap(body, base) if status == 200 else ([], [])
         sitemaps.append(
             {
@@ -129,7 +145,7 @@ async def _site_probe(client: httpx.AsyncClient, base: str) -> dict[str, Any]:
 
     async def check(url: str) -> dict[str, Any]:
         async with gate:
-            signals = (await fetch_signals(client, url)).as_dict()
+            signals = (await fetch_signals(client, url, hosts)).as_dict()
         signals["googlebot_allowed"] = parser.can_fetch("Googlebot", url)
         signals["issues"] = _issues(signals, url, in_sitemap=url != base + "/")
         return signals

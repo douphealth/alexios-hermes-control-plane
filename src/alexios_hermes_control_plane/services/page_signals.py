@@ -13,6 +13,9 @@ from urllib.parse import urljoin
 
 import httpx
 
+from alexios_hermes_control_plane.config import get_settings
+from alexios_hermes_control_plane.services.safe_http import OutboundRefused, fetch, registered_hosts
+
 MAX_REDIRECTS = 5
 MAX_HTML_BYTES = 2_000_000
 _ROBOTS_META_NAMES = frozenset({"robots", "googlebot"})
@@ -80,35 +83,44 @@ class PageSignals:
         return asdict(self)
 
 
-async def fetch_signals(client: httpx.AsyncClient, url: str) -> PageSignals:
+async def fetch_signals(
+    client: httpx.AsyncClient, url: str, allowed_hosts: frozenset[str] | None = None
+) -> PageSignals:
+    """Status, redirects, canonical and robots directives of a public page. Every hop must be a
+    registered portfolio host on a public address (services/safe_http.py); the body is streamed
+    and capped at MAX_HTML_BYTES."""
     signals = PageSignals(url=url)
-    current = url
+    hosts = allowed_hosts if allowed_hosts is not None else registered_hosts(get_settings())
     try:
-        for _ in range(MAX_REDIRECTS + 1):
-            response = await client.get(current, follow_redirects=False)
-            if response.is_redirect and response.headers.get("location"):
-                current = urljoin(current, response.headers["location"])
-                signals.redirects.append(f"{response.status_code} {current}")
-                continue
-            signals.final_url = current
-            signals.status = response.status_code
-            signals.content_type = response.headers.get("content-type", "")[:120]
-            header = response.headers.get_list("x-robots-tag")
-            signals.x_robots_tag = ", ".join(header)[:500] if header else None
-            html = ""
-            if "html" in (signals.content_type or ""):
-                html = response.content[:MAX_HTML_BYTES].decode(
-                    response.encoding or "utf-8", "replace"
-                )
-            head = parse_head(html) if html else {"canonicals": [], "robots_meta": []}
-            canonicals = head["canonicals"]
-            signals.canonical_count = len(canonicals)
-            signals.canonical = urljoin(current, canonicals[0]) if canonicals else None
-            directives = _directives(head["robots_meta"] + header)
-            signals.noindex = "noindex" in directives or "none" in directives
-            signals.nofollow = "nofollow" in directives or "none" in directives
-            return signals
-        signals.error = f"more than {MAX_REDIRECTS} redirects"
+        result = await fetch(
+            client, url, allowed_hosts=hosts, max_bytes=MAX_HTML_BYTES, max_redirects=MAX_REDIRECTS
+        )
+    except OutboundRefused as exc:
+        signals.error = f"OUTBOUND_REFUSED:{exc.reason}"
+        return signals
     except httpx.HTTPError as exc:
         signals.error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        return signals
+    signals.redirects = result.redirects
+    signals.final_url = result.final_url
+    signals.status = result.status
+    signals.content_type = result.headers.get("content-type", "")[:120]
+    header = result.headers.get_list("x-robots-tag")
+    signals.x_robots_tag = ", ".join(header)[:500] if header else None
+    html = result.text(_charset(signals.content_type)) if "html" in signals.content_type else ""
+    head = parse_head(html) if html else {"canonicals": [], "robots_meta": []}
+    canonicals = head["canonicals"]
+    signals.canonical_count = len(canonicals)
+    signals.canonical = urljoin(result.final_url, canonicals[0]) if canonicals else None
+    directives = _directives(head["robots_meta"] + header)
+    signals.noindex = "noindex" in directives or "none" in directives
+    signals.nofollow = "nofollow" in directives or "none" in directives
     return signals
+
+
+def _charset(content_type: str) -> str | None:
+    for part in content_type.split(";")[1:]:
+        name, _, value = part.strip().partition("=")
+        if name.lower() == "charset" and value:
+            return value.strip("\"'") or None
+    return None
