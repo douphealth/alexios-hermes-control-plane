@@ -96,6 +96,8 @@ class Settings(BaseSettings):
     # [{"name": "ops", "sha256": "<hex>", "scopes": ["runs:read", "runs:write", ...]}]
     api_tokens_json: str | None = None
     api_rate_limit_per_minute: int = Field(default=60, ge=1, le=6000)
+    # Operator console sign-in attempts per client address per minute (shared across replicas).
+    console_sign_in_per_minute: int = Field(default=10, ge=1, le=600)
     # Reverse proxies whose X-Forwarded-For is trusted for client addresses (uvicorn syntax).
     api_trusted_proxies: str = "127.0.0.1"
 

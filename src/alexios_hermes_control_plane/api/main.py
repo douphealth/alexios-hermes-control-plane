@@ -1,6 +1,7 @@
-"""HTTP API. Every /v1 route needs a scoped bearer token (api/security.py); POSTs that start work
-accept a principal-scoped Idempotency-Key; requests are rate limited and audited; errors and audit
-details are redacted. /healthz is public and reveals no configuration."""
+"""HTTP API. Every /v1 route needs a scoped bearer token or an operator console session
+(api/security.py, api/web.py); POSTs that start work accept a principal-scoped Idempotency-Key;
+requests are rate limited and audited; errors and audit details are redacted. /healthz is public
+and reveals no configuration. /console serves the operator console page."""
 
 import asyncio
 import hmac
@@ -19,6 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from alexios_hermes_control_plane import db
+from alexios_hermes_control_plane.api import web
 from alexios_hermes_control_plane.api.body_limit import BodyLimit
 from alexios_hermes_control_plane.api.security import (
     Principal,
@@ -65,7 +67,7 @@ app = FastAPI(title="Alexios Hermes Control Plane", version="0.5.0", lifespan=li
 MAX_BODY_BYTES = 256 * 1024
 app.add_middleware(BodyLimit, max_bytes=MAX_BODY_BYTES)
 RUN_ID = r"^[A-Za-z0-9._:-]{1,128}$"
-_AUDITED_PREFIXES = ("/v1/", "/telegram/")
+_AUDITED_PREFIXES = ("/v1/", "/telegram/", "/console/session")
 RUNS_READ = require("runs:read")
 RUNS_WRITE = require("runs:write")
 FEEDBACK_WRITE = require("feedback:write")
@@ -124,6 +126,8 @@ async def guard(request: Request, call_next: Callable[[Request], Awaitable[Respo
     response.headers["X-Request-ID"] = request_id
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    if web.is_console_path(request.url.path):
+        response.headers.update(web.CONSOLE_HEADERS)
     if request.url.path.startswith(_AUDITED_PREFIXES):
         route = request.scope.get("route")
         try:
@@ -147,6 +151,9 @@ async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
         status_code=exc.status_code,
         headers=exc.headers,
     )
+
+
+app.include_router(web.router)
 
 
 @app.get("/healthz")
