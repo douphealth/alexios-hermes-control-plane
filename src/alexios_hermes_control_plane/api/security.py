@@ -5,15 +5,25 @@ Tokens are configured as SHA-256 digests only (API_TOKENS_JSON):
 Generate one with `python -c "import secrets,hashlib;t=secrets.token_urlsafe(32);
 print(t, hashlib.sha256(t.encode()).hexdigest())"`; keep the token, configure the digest.
 With no tokens configured every protected route answers 503 (fail closed).
+
+The operator console (api/web.py) signs a browser in with one of these tokens and keeps a
+server-side session (console_sessions: only the SHA-256 of the session id is stored). Every /v1
+route accepts either the bearer token or that session cookie, with the same scopes. A request with
+an Authorization header is authenticated by the header alone, exactly as before. A cookie-
+authenticated POST/PUT/PATCH/DELETE must also carry the session's CSRF token in X-AHCP-CSRF and,
+when the browser sends an Origin header, an Origin naming this host.
 """
 
 import hashlib
 import hmac
 import json
+import secrets
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, Header, HTTPException, Request
 
@@ -52,13 +62,25 @@ def _configured_tokens(settings: Settings) -> list[tuple[str, str, frozenset[str
     return tokens
 
 
-def authenticate(settings: Settings, authorization: str | None) -> Principal:
+def _required_tokens(settings: Settings) -> list[tuple[str, str, frozenset[str]]]:
     try:
         tokens = _configured_tokens(settings)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail=f"API auth misconfigured: {exc}") from exc
     if not tokens:
         raise HTTPException(status_code=503, detail="API authentication is not configured")
+    return tokens
+
+
+def authenticate(settings: Settings, authorization: str | None) -> Principal:
+    return authenticate_with_digest(settings, authorization)[0]
+
+
+def authenticate_with_digest(
+    settings: Settings, authorization: str | None
+) -> tuple[Principal, str]:
+    """The principal and the configured digest it matched (sessions are bound to the digest)."""
+    tokens = _required_tokens(settings)
     scheme, _, presented = (authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not presented.strip():
         raise HTTPException(
@@ -69,7 +91,7 @@ def authenticate(settings: Settings, authorization: str | None) -> Principal:
     digest = hashlib.sha256(presented.strip().encode("utf-8")).hexdigest()
     for name, configured, scopes in tokens:
         if hmac.compare_digest(digest, configured):
-            return Principal(name, scopes)
+            return Principal(name, scopes), configured
     raise HTTPException(
         status_code=401, detail="Invalid token", headers={"WWW-Authenticate": "Bearer"}
     )
@@ -121,6 +143,129 @@ def client_address(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+SESSION_COOKIE = "ahcp_console_session"
+CSRF_HEADER = "X-AHCP-CSRF"
+SESSION_TTL_SECONDS = 12 * 3600
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+@dataclass(frozen=True)
+class ConsoleSession:
+    principal: Principal
+    csrf_token: str
+    expires_at: datetime
+
+
+def session_digest(session_id: str) -> str:
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+
+
+def _token_ref(configured_digest: str) -> str:
+    return hashlib.sha256(f"ahcp-console-session:{configured_digest}".encode()).hexdigest()
+
+
+async def open_session(principal: Principal, configured_digest: str) -> tuple[str, ConsoleSession]:
+    """A new session for a principal that just presented a valid token. Returns the raw session
+    id (for the cookie; never stored) and the session."""
+    session_id = secrets.token_urlsafe(32)  # 32 random bytes
+    csrf_token = secrets.token_urlsafe(32)
+    expires_at = await (await pool()).fetchval(
+        """
+        INSERT INTO console_sessions(id_sha256, principal, scopes, csrf_token, token_ref,
+            expires_at)
+        VALUES($1, $2, $3, $4, $5, now() + make_interval(secs => $6))
+        RETURNING expires_at
+        """,
+        session_digest(session_id),
+        principal.name,
+        sorted(principal.scopes),
+        csrf_token,
+        _token_ref(configured_digest),
+        float(SESSION_TTL_SECONDS),
+    )
+    return session_id, ConsoleSession(principal, csrf_token, expires_at)
+
+
+async def load_session(settings: Settings, session_id: str | None) -> ConsoleSession | None:
+    """The live session for a cookie value, or None (unknown, expired, revoked, or its token was
+    rotated or removed). Scopes are those stored at sign-in that the token still has."""
+    tokens = _required_tokens(settings)
+    if not session_id or len(session_id) > 256:
+        return None
+    row = await (await pool()).fetchrow(
+        "SELECT principal, scopes, csrf_token, token_ref, expires_at FROM console_sessions "
+        "WHERE id_sha256=$1 AND revoked_at IS NULL AND expires_at > now()",
+        session_digest(session_id),
+    )
+    if row is None:
+        return None
+    for name, configured, scopes in tokens:
+        if name == row["principal"] and hmac.compare_digest(
+            _token_ref(configured), row["token_ref"]
+        ):
+            granted = frozenset(row["scopes"]) & scopes
+            return ConsoleSession(Principal(name, granted), row["csrf_token"], row["expires_at"])
+    return None
+
+
+async def revoke_session(session_id: str) -> bool:
+    revoked = await (await pool()).fetchval(
+        "UPDATE console_sessions SET revoked_at=now() "
+        "WHERE id_sha256=$1 AND revoked_at IS NULL RETURNING 1",
+        session_digest(session_id),
+    )
+    return revoked is not None
+
+
+def _host_port(netloc: str, scheme: str) -> tuple[str, int | None]:
+    parsed = urlsplit(f"//{netloc}")
+    try:
+        port = parsed.port
+    except ValueError:
+        return "", None
+    return (parsed.hostname or "").lower(), port or _DEFAULT_PORTS.get(scheme)
+
+
+def check_origin(request: Request) -> None:
+    """A browser's Origin, when sent, must name the host this request was sent to."""
+    origin = request.headers.get("origin")
+    if origin is None:
+        return
+    parsed = urlsplit(origin)
+    scheme = parsed.scheme.lower()
+    expected = _host_port(request.headers.get("host", ""), scheme)
+    if (
+        scheme not in _DEFAULT_PORTS
+        or not expected[0]
+        or _host_port(parsed.netloc, scheme) != expected
+    ):
+        raise HTTPException(403, "Origin does not match this host")
+
+
+def check_csrf(request: Request, session: ConsoleSession) -> None:
+    check_origin(request)
+    presented = request.headers.get(CSRF_HEADER, "")
+    if not presented or not hmac.compare_digest(
+        presented.encode("utf-8"), session.csrf_token.encode("utf-8")
+    ):
+        raise HTTPException(403, f"{CSRF_HEADER} header missing or invalid")
+
+
+async def session_principal(settings: Settings, request: Request, session_id: str) -> Principal:
+    session = await load_session(settings, session_id)
+    if session is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Console session expired or revoked; sign in again",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    request.state.principal = session.principal.name
+    if request.method.upper() in _UNSAFE_METHODS:
+        check_csrf(request, session)
+    return session.principal
+
+
 def require(scope: str) -> Any:
     if scope not in SCOPES:
         raise ValueError(f"unknown scope {scope}")
@@ -135,7 +280,11 @@ def require(scope: str) -> Any:
         retry = limiter.check(f"addr:{address}", settings.api_rate_limit_per_minute * 2)
         if retry is not None:
             raise HTTPException(429, "Too many requests", headers={"Retry-After": str(retry)})
-        principal = authenticate(settings, authorization)
+        session_id = request.cookies.get(SESSION_COOKIE)
+        if authorization is None and session_id:
+            principal = await session_principal(settings, request, session_id)
+        else:
+            principal = authenticate(settings, authorization)
         request.state.principal = principal.name
         if scope not in principal.scopes:
             raise HTTPException(status_code=403, detail=f"Token lacks scope {scope}")
