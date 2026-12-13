@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from alexios_hermes_control_plane.services.identity import site_key as _site_key
@@ -112,6 +112,20 @@ class Settings(BaseSettings):
     # Index Engine dashboard read API (READ_TOKEN); unset = the integration is reported unavailable.
     index_engine_url: str | None = None
     index_engine_read_token: str | None = None
+
+    # AXIOM change control (protocol axiom-cc v1): the cross-agent contract for production writes.
+    # One production writer per site across every agent; GitHub-backed locks and a JSON ledger.
+    # Production writes are refused without a token or when the ledger is unreachable.
+    axiom_cc_token: SecretStr | None = None
+    axiom_cc_repo: str = "douphealth/hermes-config-001"
+    axiom_cc_ledger_issue: int = Field(default=6, ge=1)
+    axiom_cc_timeout_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
+    # AXIOM budget: existing content URLs edited per site per rolling 7 days, across all agents.
+    axiom_site_weekly_url_edits: int = Field(default=2, ge=1, le=20)
+
+    # Staging writes also require the hermes-cw conditional-write plugin unless this is false.
+    # Production writes always require it.
+    wordpress_staging_require_conditional_writes: bool = True
 
     allow_production_writes: bool = Field(default=False)
 

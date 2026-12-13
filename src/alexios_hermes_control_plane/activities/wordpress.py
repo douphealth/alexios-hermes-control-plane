@@ -18,6 +18,7 @@ Authenticated requests never follow redirects.
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -34,7 +35,7 @@ from alexios_hermes_control_plane.schemas.execution import (
     WordPressMutation,
     WordPressSnapshot,
 )
-from alexios_hermes_control_plane.services import content_guard
+from alexios_hermes_control_plane.services import change_control, content_guard
 from alexios_hermes_control_plane.services.http import shared_client
 from alexios_hermes_control_plane.services.identity import (
     canonical_path,
@@ -43,6 +44,8 @@ from alexios_hermes_control_plane.services.identity import (
     site_key,
 )
 from alexios_hermes_control_plane.services.page_signals import fetch_signals
+
+logger = logging.getLogger(__name__)
 
 _SUPPORTED_POST_TYPES = ("posts", "pages")
 _clients: dict[tuple[int, str, str], httpx.AsyncClient] = {}
@@ -258,6 +261,71 @@ def _write_allowed(mutation: WordPressMutation) -> None:
         raise PermissionError("WordPress content updates are disabled")
 
 
+CONDITIONAL_PROTOCOL = "hermes-cw"
+CONDITIONAL_FEATURE = "if-match-sha256"
+CONDITIONAL_HEADER = "X-Hermes-If-Match"
+CONDITIONAL_CONFIRMATION = "X-Hermes-CW"
+
+
+def precondition(**hashes: str) -> dict[str, str]:
+    """`X-Hermes-If-Match: title=<sha256>;content=<sha256>` (raw stored field hashes)."""
+    value = ";".join(f"{name}={digest}" for name, digest in hashes.items())
+    return {CONDITIONAL_HEADER: value}
+
+
+def _confirmed(response: httpx.Response) -> bool:
+    return "checked" in response.headers.get(CONDITIONAL_CONFIRMATION, "")
+
+
+async def conditional_support(site: dict[str, str], mode: RunMode) -> str | None:
+    """None when the site's hermes-cw plugin advertises compare-and-set writes; else why not."""
+    try:
+        response = await _client(site, mode).get(
+            f"{site['base_url']}/wp-json/{CONDITIONAL_PROTOCOL}/v1/capabilities"
+        )
+    except httpx.HTTPError as exc:
+        return f"CONDITIONAL_WRITE_UNKNOWN:{type(exc).__name__}"
+    if response.status_code == 404:
+        return "CONDITIONAL_WRITE_UNSUPPORTED"
+    if response.status_code != 200:
+        return f"CONDITIONAL_WRITE_UNKNOWN:HTTP_{response.status_code}"
+    try:
+        payload = response.json()
+    except ValueError:
+        return "CONDITIONAL_WRITE_UNKNOWN:INVALID_JSON"
+    if (
+        not isinstance(payload, dict)
+        or payload.get("protocol") != CONDITIONAL_PROTOCOL
+        or not isinstance(payload.get("version"), int)
+        or payload["version"] < 1
+        or CONDITIONAL_FEATURE not in (payload.get("features") or [])
+    ):
+        return "CONDITIONAL_WRITE_UNSUPPORTED"
+    return None
+
+
+def _conditional_required(mode: RunMode) -> bool:
+    return (
+        mode == RunMode.PRODUCTION_APPROVED
+        or get_settings().wordpress_staging_require_conditional_writes
+    )
+
+
+async def _change_lock_problem(mutation_id: str) -> str | None:
+    """Production: the AXIOM ledger must still show this mutation as the site's holder."""
+    intent = await write_safety.get_intent(mutation_id)
+    if intent is None:
+        return "NO_INTENT"
+    if intent.get("change_lock_seq") is None or not intent.get("change_lock_site"):
+        return "CHANGE_LOCK_NOT_HELD"
+    return await change_control.verify_holder(
+        get_settings(),
+        str(intent["change_lock_site"]),
+        mutation_id,
+        int(intent["change_lock_seq"]),
+    )
+
+
 @activity.defn
 async def wordpress_apply_mutation(
     mutation_payload: dict[str, Any], snapshot_payload: dict[str, Any], mode: str
@@ -350,7 +418,24 @@ async def wordpress_apply_reserved(
     except SiteConfigError as exc:
         return receipt("NOT_APPLIED", detail=f"SITE_CONFIG: {exc}")
 
-    refusal = await write_safety.begin_write(mutation.mutation_id, fencing_token)
+    if run_mode == RunMode.PRODUCTION_APPROVED:
+        lock_problem = await _change_lock_problem(mutation.mutation_id)
+        if lock_problem:
+            return receipt("NOT_APPLIED", detail=lock_problem)
+    if _conditional_required(run_mode):
+        unsupported = await conditional_support(site, run_mode)
+        if unsupported:
+            return receipt("NOT_APPLIED", detail=unsupported)
+
+    margin = write_safety.boundary_margin_seconds()
+    before_field = snapshot.title_raw if field == "title" else snapshot.content_raw
+    refusal = await write_safety.begin_write(
+        mutation.mutation_id,
+        fencing_token,
+        intended_sha256=sha256_text(mutation.value),
+        before_sha256=sha256_text(before_field),
+        margin_seconds=margin,
+    )
     if refusal is not None:
         # Fenced out, lease lost, paused, or already attempted: WordPress is not touched. A
         # REFUSED receipt makes the workflow reconcile from the intent instead of assuming.
@@ -383,21 +468,30 @@ async def wordpress_apply_reserved(
     if problems:
         return await not_applied("CONTENT_GUARD: " + "; ".join(problems))
 
+    snapshot_json = snapshot.model_dump_json()
+    backup_path: str | None
     try:
         backup_path = await asyncio.to_thread(_backup_snapshot, snapshot, mutation.mutation_id)
-    except OSError as exc:
-        return await not_applied(f"BACKUP_FAILED:{type(exc).__name__}")
-    await write_safety.set_intent_state(
-        mutation.mutation_id, "WRITING", None, from_states=("WRITING",), backup_path=backup_path
-    )
+    except OSError:
+        backup_path = None  # the database copy below is the durable rollback source
+    if not await write_safety.record_backup(mutation.mutation_id, backup_path, snapshot_json):
+        return await not_applied("BACKUP_NOT_RECORDED")
+
+    late = await write_safety.final_check(mutation.mutation_id, fencing_token, margin)
+    if late is not None:
+        return receipt("NOT_APPLIED", detail=f"FINAL_CHECK:{late}", backup_path=backup_path)
 
     body = {field: mutation.value}
+    headers = precondition(title=expected_title, content=expected_content)
     try:
         response = await _client(site, run_mode).post(
             _item_endpoint(site["base_url"], snapshot.post_type, mutation.post_id),
             params={"context": "edit", "_fields": "id,title,content,modified_gmt"},
             json=body,
+            headers=headers,
         )
+        if response.status_code == 412:
+            return await not_applied("CONCURRENT_EDIT: WordPress precondition failed (412)")
         response.raise_for_status()
         stored = _raw_field(response.json(), field)
     except (httpx.HTTPError, ValueError) as exc:
@@ -407,6 +501,12 @@ async def wordpress_apply_reserved(
             mutation.mutation_id, outcome, detail, from_states=("WRITING",)
         )
         return receipt(outcome, detail=detail, backup_path=backup_path)
+    confirmed = _confirmed(response)
+    await write_safety.record_conditional(mutation.mutation_id, confirmed)
+    if not confirmed and _conditional_required(run_mode):
+        # The plugin vanished between the capability check and the write: the change landed
+        # without the compare-and-set. It is still recorded and validated as a normal write.
+        logger.warning("write %s landed without a confirmed precondition", mutation.mutation_id)
 
     if stored is None:
         await write_safety.set_intent_state(
@@ -426,7 +526,12 @@ async def wordpress_apply_reserved(
             from_states=("NOT_APPLIED", "CONFLICT"),
         )
         return receipt("AMBIGUOUS", detail="intent changed during write", backup_path=backup_path)
-    return receipt("APPLIED", after_sha256=after, backup_path=backup_path)
+    return receipt(
+        "APPLIED",
+        after_sha256=after,
+        backup_path=backup_path,
+        detail=None if confirmed else "UNCONFIRMED_PRECONDITION",
+    )
 
 
 @activity.defn
@@ -536,37 +641,74 @@ async def wordpress_validate_mutation(
     return receipt.model_copy(update={"status": "VALIDATED"}).model_dump(mode="json")
 
 
+async def _load_backup(mutation_id: str, backup_path: str | None) -> WordPressSnapshot:
+    """The pre-write snapshot: the copy stored with the intent first, the backup file second."""
+    stored = await write_safety.backup_snapshot_json(mutation_id)
+    if stored:
+        return WordPressSnapshot.model_validate_json(stored)
+    if not backup_path:
+        raise ValueError("Rollback has no stored snapshot and no backup path")
+    raw_snapshot = await asyncio.to_thread(Path(backup_path).read_text, encoding="utf-8")
+    return WordPressSnapshot.model_validate_json(raw_snapshot)
+
+
+async def _restore_field(
+    site: dict[str, str],
+    mode: RunMode,
+    backup: WordPressSnapshot,
+    field: str,
+    expected_current: str,
+) -> str:
+    """Write `field` back to the backup value only while it still holds `expected_current`
+    (compare-and-set when the site supports it), then verify with an independent read."""
+    previous = backup.title_raw if field == "title" else backup.content_raw
+    headers = (
+        precondition(**{field: sha256_text(expected_current)})
+        if await conditional_support(site, mode) is None
+        else {}
+    )
+    response = await _client(site, mode).post(
+        _item_endpoint(site["base_url"], backup.post_type, backup.post_id),
+        params={"context": "edit", "_fields": "id,title,content"},
+        json={field: previous},
+        headers=headers,
+    )
+    if response.status_code == 412:
+        return "ROLLBACK_CONFLICT"
+    response.raise_for_status()
+    verified = _raw_field(await _read_item(site, mode, backup.post_type, backup.post_id), field)
+    if verified != previous:
+        # Raised so the activity retries: the next attempt re-reads and decides again.
+        raise RuntimeError(f"rollback not verified: {field} does not hold the previous value")
+    return "ROLLED_BACK"
+
+
 @activity.defn
 async def wordpress_rollback_reserved(
     mutation_payload: dict[str, Any], receipt_payload: dict[str, Any], mode: str
 ) -> dict[str, Any]:
-    """Field-level, conflict-safe rollback: restore the changed field from the backup only while
-    WordPress still holds the value this mutation wrote. Idempotent (already restored = done)."""
+    """Field-level, conflict-safe rollback: restore the changed field from the stored snapshot
+    only while WordPress still holds the value this mutation wrote (compare-and-set where
+    supported), then verify by reading it back. Idempotent (already restored = done)."""
     run_mode = RunMode(mode)
     mutation = WordPressMutation.model_validate(mutation_payload)
     receipt = MutationReceipt.model_validate(receipt_payload)
-    if not receipt.backup_path:
-        raise ValueError("Rollback receipt has no backup path")
-    raw_snapshot = await asyncio.to_thread(Path(receipt.backup_path).read_text, encoding="utf-8")
-    backup = WordPressSnapshot.model_validate_json(raw_snapshot)
+    backup = await _load_backup(mutation.mutation_id, receipt.backup_path)
     field = write_safety.mutation_field(mutation)
     previous = backup.title_raw if field == "title" else backup.content_raw
     site = _credentials(mutation.site_id, run_mode)
     current = _raw_field(await _read_item(site, run_mode, backup.post_type, backup.post_id), field)
     if current == previous:
-        state, detail = "ROLLED_BACK", "already holds the previous value"
+        state, detail = "ROLLED_BACK", "already holds the previous value (verified by read)"
     elif current != mutation.value:
         state, detail = "ROLLBACK_CONFLICT", "post changed after the write; not overwritten"
     else:
-        response = await _client(site, run_mode).post(
-            _item_endpoint(site["base_url"], backup.post_type, backup.post_id),
-            params={"context": "edit", "_fields": "id,title,content"},
-            json={field: previous},
+        state = await _restore_field(site, run_mode, backup, field, mutation.value)
+        detail = (
+            "restored the changed field; verified by an independent read"
+            if state == "ROLLED_BACK"
+            else "post changed during rollback (412); not overwritten"
         )
-        response.raise_for_status()
-        if _raw_field(response.json(), field) != previous:
-            raise RuntimeError("rollback response does not hold the previous value")
-        state, detail = "ROLLED_BACK", "restored the changed field from the backup"
     await write_safety.set_intent_state(
         mutation.mutation_id,
         state,
@@ -580,20 +722,26 @@ async def wordpress_rollback_reserved(
 
 @activity.defn
 async def wordpress_rollback_mutation(receipt_payload: dict[str, Any]) -> dict[str, Any]:
-    """Legacy signature (in-flight workflows): restores title and content from the backup."""
+    """Legacy signature (in-flight workflows). Legacy receipts do not say which field was written,
+    so only a single field that differs from the backup is restored, never the post status;
+    when both fields differ the post is left alone as a conflict. Verified by an independent read.
+    """
     receipt = MutationReceipt.model_validate(receipt_payload)
-    if not receipt.backup_path:
-        raise ValueError("Rollback receipt has no backup path")
-    backup_path = Path(receipt.backup_path)
-    raw_snapshot = await asyncio.to_thread(backup_path.read_text, encoding="utf-8")
-    snapshot = WordPressSnapshot.model_validate_json(raw_snapshot)
-    site = _credentials(snapshot.site_id)
-    endpoint = _item_endpoint(site["base_url"], snapshot.post_type, snapshot.post_id)
-    body = {"title": snapshot.title_raw, "content": snapshot.content_raw}
-    if get_settings().wordpress_allow_status_changes:
-        body["status"] = snapshot.status
-    response = await _client(site).post(endpoint, json=body)
-    response.raise_for_status()
-    return receipt.model_copy(update={"status": "ROLLED_BACK", "rolled_back": True}).model_dump(
-        mode="json"
-    )
+    backup = await _load_backup(receipt.mutation_id, receipt.backup_path)
+    site = _credentials(backup.site_id)
+    mode = RunMode.PRODUCTION_APPROVED
+    item = await _read_item(site, mode, backup.post_type, backup.post_id)
+    current = {name: _raw_field(item, name) for name in ("title", "content")}
+    previous = {"title": backup.title_raw, "content": backup.content_raw}
+    changed = [name for name in ("title", "content") if current[name] != previous[name]]
+    if not changed:
+        state, detail = "ROLLED_BACK", "already holds the previous values (verified by read)"
+    elif len(changed) > 1 or current[changed[0]] is None:
+        state, detail = "ROLLBACK_CONFLICT", "title and content both changed; not overwritten"
+    else:
+        name = changed[0]
+        state = await _restore_field(site, mode, backup, name, str(current[name]))
+        detail = f"restored {name} only; verified by an independent read"
+    return receipt.model_copy(
+        update={"status": state, "rolled_back": state == "ROLLED_BACK", "detail": detail}
+    ).model_dump(mode="json")

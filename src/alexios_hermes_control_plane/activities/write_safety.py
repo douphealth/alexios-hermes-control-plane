@@ -13,8 +13,17 @@ Protocol for every WordPress write (workflows/autonomous.py):
    AMBIGUOUS (the request may have reached WordPress). AMBIGUOUS and WRITING are resolved only by
    reading WordPress (`wordpress_reconcile_intent`), never by writing again.
 4. `release_write` - drops the leases held by the token; refunds an unused production authorization.
+
+Production writes also hold the AXIOM site lock (services/change_control.py, protocol axiom-cc v1),
+the cross-agent contract: taken after the Postgres reservation, re-verified at the final boundary,
+given back only once the intent is resolved. `begin_write` and `final_check` re-validate, right
+before the request: the fencing token, both leases (with a margin covering the request timeout),
+the operator controls, the production flag, the authorization (revoked or expired = refused) and
+the intent's before/intended hashes.
 """
 
+import asyncio
+import logging
 from datetime import timedelta
 from typing import Any
 
@@ -29,13 +38,15 @@ from alexios_hermes_control_plane.schemas.execution import (
     WordPressMutation,
     WordPressSnapshot,
 )
-from alexios_hermes_control_plane.services import coordination
+from alexios_hermes_control_plane.services import change_control, coordination
 from alexios_hermes_control_plane.services.identity import (
     canonical_path,
     canonical_url,
     sha256_text,
     site_key,
 )
+
+logger = logging.getLogger(__name__)
 
 WRITE_MODES = frozenset({RunMode.STAGING, RunMode.PRODUCTION_APPROVED})
 UNRESOLVED_STATES = (
@@ -315,7 +326,7 @@ async def reserve_write(request: dict[str, Any]) -> dict[str, Any]:
     coordination_detail: dict[str, Any] = {}
     if mode == RunMode.PRODUCTION_APPROVED:
         decision = await coordination.check(
-            settings, mutation.target_url, mutation.mutation_type.value
+            settings, mutation.target_url, mutation.mutation_type.value, post_id=mutation.post_id
         )
         coordination_detail = coordination.describe(decision)
         if decision.blocked:
@@ -342,6 +353,24 @@ async def reserve_write(request: dict[str, Any]) -> dict[str, Any]:
                 )
         except _Refusal as refusal:
             return refused(refusal.reason, **refusal.detail)
+
+    change_lock: dict[str, Any] = {}
+    if mode == RunMode.PRODUCTION_APPROVED:
+        lock = await _take_change_lock(settings, site, mutation, canonical)
+        change_lock = {"reason": lock.reason, "site": lock.site, "seq": lock.seq}
+        if not lock.allowed:
+            async with connection_pool.acquire() as connection, connection.transaction():
+                await _release_reservation(
+                    connection, mutation.mutation_id, reserved["fencing_token"]
+                )
+            return refused(lock.reason, change_lock={**change_lock, **lock.detail})
+        await connection_pool.execute(
+            "UPDATE write_intents SET change_lock_site=$2, change_lock_seq=$3, "
+            "change_lock_released_at=NULL, updated_at=now() WHERE mutation_id=$1",
+            mutation.mutation_id,
+            lock.site,
+            lock.seq,
+        )
     return {
         "reserved": True,
         "reason": "RESERVED",
@@ -350,18 +379,111 @@ async def reserve_write(request: dict[str, Any]) -> dict[str, Any]:
         "canonical_url": canonical,
         "lease_seconds": settings.write_lease_seconds,
         "coordination": coordination_detail,
+        "change_lock": change_lock,
         **reserved,
     }
 
 
-async def begin_write(mutation_id: str, fencing_token: int) -> str | None:
+async def own_edits_7d(site: str, exclude_mutation_id: str) -> int:
+    """Production writes Hermes attempted on `site` in the last 7 days (AXIOM budget)."""
+    connection_pool = await pool()
+    count = await connection_pool.fetchval(
+        """
+        SELECT count(*) FROM write_intents
+        WHERE site_key=$1 AND mode='PRODUCTION_APPROVED' AND mutation_id <> $2
+          AND created_at > now() - interval '7 days'
+          AND state NOT IN ('RESERVED', 'NOT_APPLIED', 'RELEASED')
+        """,
+        site,
+        exclude_mutation_id,
+    )
+    return int(count or 0)
+
+
+async def intent_state(mutation_id: str) -> str | None:
+    connection_pool = await pool()
+    value = await connection_pool.fetchval(
+        "SELECT state FROM write_intents WHERE mutation_id=$1", mutation_id
+    )
+    return str(value) if value is not None else None
+
+
+async def _take_change_lock(
+    settings: Any, site: str, mutation: WordPressMutation, canonical: str
+) -> change_control.LockDecision:
+    try:
+        lock_site = change_control.site_name(site)
+    except ValueError:
+        return change_control.LockDecision(False, "INVALID_SITE_FOR_CHANGE_LOCK", site)
+    return await change_control.acquire(
+        settings,
+        lock_site,
+        mutation.mutation_id,
+        f"{mutation.mutation_type.value} {canonical}",
+        own_edits_7d=await own_edits_7d(site, mutation.mutation_id),
+        intent_state=intent_state,
+    )
+
+
+async def _boundary_problem(
+    connection: asyncpg.Connection,
+    intent: asyncpg.Record,
+    fencing_token: int,
+    margin_seconds: float,
+) -> str | None:
+    """Everything a write needs at the instant it is sent; None when all of it still holds."""
+    if int(intent["fencing_token"]) != fencing_token:
+        return "FENCED_STALE_TOKEN"
+    for key in (
+        url_lease_key(intent["site_key"], intent["canonical_url"]),
+        site_lease_key(intent["site_key"]),
+    ):
+        lease_ok = await connection.fetchval(
+            "SELECT 1 FROM write_leases WHERE resource_key=$1 AND fencing_token=$2 "
+            "AND expires_at > now() + make_interval(secs => $3)",
+            key,
+            fencing_token,
+            float(margin_seconds),
+        )
+        if not lease_ok:
+            return "LEASE_EXPIRED"
+    paused = await paused_reason(connection, intent["site_key"])
+    if paused:
+        return paused
+    if intent["mode"] == RunMode.PRODUCTION_APPROVED.value:
+        if not get_settings().allow_production_writes:
+            return "PRODUCTION_WRITES_DISABLED"
+        if intent["authorization_id"] is None:
+            return "NO_PRODUCTION_AUTHORIZATION"
+        authorization = await connection.fetchrow(
+            "SELECT revoked_at, expires_at > now() AS live FROM write_authorizations WHERE id=$1",
+            intent["authorization_id"],
+        )
+        if authorization is None or authorization["revoked_at"] is not None:
+            return "AUTHORIZATION_REVOKED"
+        if not authorization["live"]:
+            return "AUTHORIZATION_EXPIRED"
+    return None
+
+
+def boundary_margin_seconds() -> float:
+    """Leases must outlive the request that is about to be sent."""
+    return float(get_settings().wordpress_request_timeout_seconds) + 5.0
+
+
+async def begin_write(
+    mutation_id: str,
+    fencing_token: int,
+    *,
+    intended_sha256: str | None = None,
+    before_sha256: str | None = None,
+    margin_seconds: float = 0.0,
+) -> str | None:
     """RESERVED -> WRITING for the current token holder. Returns a refusal reason, or None."""
     connection_pool = await pool()
     async with connection_pool.acquire() as connection, connection.transaction():
         intent = await connection.fetchrow(
-            "SELECT site_key, canonical_url, state, fencing_token FROM write_intents "
-            "WHERE mutation_id=$1 FOR UPDATE",
-            mutation_id,
+            "SELECT * FROM write_intents WHERE mutation_id=$1 FOR UPDATE", mutation_id
         )
         if intent is None:
             return "NO_INTENT"
@@ -369,25 +491,70 @@ async def begin_write(mutation_id: str, fencing_token: int) -> str | None:
             return "FENCED_STALE_TOKEN"
         if intent["state"] != "RESERVED":
             return f"NOT_RESERVED:{intent['state']}"
-        lease_ok = await connection.fetchval(
-            "SELECT 1 FROM write_leases WHERE resource_key=$1 AND fencing_token=$2 "
-            "AND expires_at > now()",
-            url_lease_key(intent["site_key"], intent["canonical_url"]),
-            fencing_token,
-        )
-        if not lease_ok:
-            await _set_state(connection, mutation_id, "NOT_APPLIED", "LEASE_EXPIRED")
-            return "LEASE_EXPIRED"
-        paused = await paused_reason(connection, intent["site_key"])
-        if paused:
-            await _set_state(connection, mutation_id, "NOT_APPLIED", paused)
-            return paused.split(":", 1)[0]
+        if (intended_sha256 is not None and intent["intended_sha256"] != intended_sha256) or (
+            before_sha256 is not None and intent["before_sha256"] != before_sha256
+        ):
+            await _set_state(connection, mutation_id, "NOT_APPLIED", "INTENT_IDENTITY_MISMATCH")
+            return "INTENT_IDENTITY_MISMATCH"
+        problem = await _boundary_problem(connection, intent, fencing_token, margin_seconds)
+        if problem:
+            await _set_state(connection, mutation_id, "NOT_APPLIED", problem)
+            return problem.split(":", 1)[0]
         await connection.execute(
             "UPDATE write_intents SET state='WRITING', attempts=attempts+1, updated_at=now() "
             "WHERE mutation_id=$1",
             mutation_id,
         )
     return None
+
+
+async def final_check(mutation_id: str, fencing_token: int, margin_seconds: float) -> str | None:
+    """The last re-validation before the request leaves: WRITING, same token, leases, controls,
+    authorization. A refusal moves WRITING -> NOT_APPLIED (nothing was sent)."""
+    connection_pool = await pool()
+    async with connection_pool.acquire() as connection, connection.transaction():
+        intent = await connection.fetchrow(
+            "SELECT * FROM write_intents WHERE mutation_id=$1 FOR UPDATE", mutation_id
+        )
+        if intent is None:
+            return "NO_INTENT"
+        if intent["state"] != "WRITING":
+            return f"NOT_WRITING:{intent['state']}"
+        problem = await _boundary_problem(connection, intent, fencing_token, margin_seconds)
+        if problem:
+            await _set_state(connection, mutation_id, "NOT_APPLIED", problem)
+            return problem.split(":", 1)[0]
+    return None
+
+
+async def record_backup(mutation_id: str, backup_path: str | None, snapshot_json: str) -> bool:
+    """Store the pre-write snapshot with the WRITING intent (durable rollback source)."""
+    connection_pool = await pool()
+    status = await connection_pool.execute(
+        "UPDATE write_intents SET backup_json=$2::jsonb, backup_path=COALESCE($3, backup_path), "
+        "updated_at=now() WHERE mutation_id=$1 AND state='WRITING'",
+        mutation_id,
+        snapshot_json,
+        backup_path,
+    )
+    return str(status).endswith(" 1")
+
+
+async def record_conditional(mutation_id: str, confirmed: bool) -> None:
+    connection_pool = await pool()
+    await connection_pool.execute(
+        "UPDATE write_intents SET conditional_write=$2 WHERE mutation_id=$1",
+        mutation_id,
+        confirmed,
+    )
+
+
+async def backup_snapshot_json(mutation_id: str) -> str | None:
+    connection_pool = await pool()
+    value = await connection_pool.fetchval(
+        "SELECT backup_json::text FROM write_intents WHERE mutation_id=$1", mutation_id
+    )
+    return str(value) if value is not None else None
 
 
 async def _set_state(
@@ -447,58 +614,131 @@ async def mark_write_outcome(mutation_id: str, state: str, detail: str | None = 
     return await set_intent_state(mutation_id, state, detail, from_states=tuple(allowed_from))
 
 
-@activity.defn
-async def release_write(mutation_id: str, fencing_token: int) -> dict[str, Any]:
-    """Drop the token's leases; RESERVED -> RELEASED; refund an unused authorization. Idempotent."""
-    connection_pool = await pool()
-    async with connection_pool.acquire() as connection, connection.transaction():
-        released = await connection.execute(
-            "DELETE FROM write_leases WHERE fencing_token=$1", fencing_token
+async def _release_reservation(
+    connection: asyncpg.Connection, mutation_id: str, fencing_token: int
+) -> tuple[int, bool]:
+    """Drop the token's leases; RESERVED -> RELEASED; refund an unused authorization."""
+    released = await connection.execute(
+        "DELETE FROM write_leases WHERE fencing_token=$1", fencing_token
+    )
+    await connection.execute(
+        "UPDATE write_intents SET state='RELEASED', updated_at=now() "
+        "WHERE mutation_id=$1 AND fencing_token=$2 AND state='RESERVED'",
+        mutation_id,
+        fencing_token,
+    )
+    intent = await connection.fetchrow(
+        "SELECT state, authorization_id FROM write_intents "
+        "WHERE mutation_id=$1 AND fencing_token=$2 FOR UPDATE",
+        mutation_id,
+        fencing_token,
+    )
+    refunded = False
+    if (
+        intent is not None
+        and intent["state"] in REUSABLE_STATES
+        and intent["authorization_id"] is not None
+    ):
+        await connection.execute(
+            "UPDATE write_authorizations SET used_mutations = used_mutations - 1 "
+            "WHERE id=$1 AND used_mutations > 0",
+            intent["authorization_id"],
         )
         await connection.execute(
-            "UPDATE write_intents SET state='RELEASED', updated_at=now() "
-            "WHERE mutation_id=$1 AND fencing_token=$2 AND state='RESERVED'",
+            "UPDATE write_intents SET authorization_id=NULL, "
+            "detail=concat_ws('; ', detail, 'authorization refunded') WHERE mutation_id=$1",
             mutation_id,
-            fencing_token,
         )
-        intent = await connection.fetchrow(
-            "SELECT state, authorization_id FROM write_intents "
-            "WHERE mutation_id=$1 AND fencing_token=$2 FOR UPDATE",
+        refunded = True
+    return int(str(released).rsplit(" ", 1)[-1] or 0), refunded
+
+
+async def release_change_lock(mutation_id: str) -> dict[str, Any] | None:
+    """Give the AXIOM lock back once the intent is resolved; an unresolved write keeps it."""
+    connection_pool = await pool()
+    intent = await connection_pool.fetchrow(
+        "SELECT state, detail, change_lock_site, change_lock_seq, change_lock_released_at "
+        "FROM write_intents WHERE mutation_id=$1",
+        mutation_id,
+    )
+    if intent is None or intent["change_lock_seq"] is None:
+        return None
+    if intent["change_lock_released_at"] is not None:
+        return {"released": True, "reason": "ALREADY_RELEASED"}
+    if intent["state"] not in change_control.RELEASABLE_STATES:
+        logger.warning(
+            "AXIOM lock kept for %s: intent %s is unresolved", mutation_id, intent["state"]
+        )
+        return {"released": False, "reason": f"KEPT_UNRESOLVED:{intent['state']}"}
+    result = await change_control.release(
+        get_settings(),
+        str(intent["change_lock_site"]),
+        mutation_id,
+        str(intent["state"]),
+        str(intent["detail"] or intent["state"]),
+    )
+    if result.get("released"):
+        await connection_pool.execute(
+            "UPDATE write_intents SET change_lock_released_at=now() WHERE mutation_id=$1",
             mutation_id,
-            fencing_token,
         )
-        refunded = False
-        if (
-            intent is not None
-            and intent["state"] in REUSABLE_STATES
-            and intent["authorization_id"] is not None
-        ):
-            await connection.execute(
-                "UPDATE write_authorizations SET used_mutations = used_mutations - 1 "
-                "WHERE id=$1 AND used_mutations > 0",
-                intent["authorization_id"],
-            )
-            await connection.execute(
-                "UPDATE write_intents SET authorization_id=NULL, "
-                "detail=concat_ws('; ', detail, 'authorization refunded') WHERE mutation_id=$1",
-                mutation_id,
-            )
-            refunded = True
+    return result
+
+
+@activity.defn
+async def release_write(mutation_id: str, fencing_token: int) -> dict[str, Any]:
+    """Drop the token's leases; RESERVED -> RELEASED; refund an unused authorization; give the
+    AXIOM lock back when the intent is resolved. Idempotent."""
+    connection_pool = await pool()
+    async with connection_pool.acquire() as connection, connection.transaction():
+        released, refunded = await _release_reservation(connection, mutation_id, fencing_token)
         state = await connection.fetchval(
             "SELECT state FROM write_intents WHERE mutation_id=$1", mutation_id
         )
+    change_lock = await release_change_lock(mutation_id)
     return {
         "mutation_id": mutation_id,
-        "leases_released": int(str(released).rsplit(" ", 1)[-1] or 0),
+        "leases_released": released,
         "authorization_refunded": refunded,
         "state": state,
+        "change_lock": change_lock,
     }
+
+
+async def sweep_change_locks(limit: int = 3, budget_seconds: float = 15.0) -> list[dict[str, Any]]:
+    """Release AXIOM locks of intents that resolved after their workflow gave up (best effort)."""
+    connection_pool = await pool()
+    rows = await connection_pool.fetch(
+        """
+        SELECT mutation_id FROM write_intents
+        WHERE change_lock_seq IS NOT NULL AND change_lock_released_at IS NULL
+          AND state = ANY($1::text[])
+        ORDER BY updated_at ASC LIMIT $2
+        """,
+        list(change_control.RELEASABLE_STATES),
+        limit,
+    )
+    results: list[dict[str, Any]] = []
+
+    async def sweep() -> None:
+        for row in rows:
+            outcome = await release_change_lock(str(row["mutation_id"]))
+            results.append({"mutation_id": str(row["mutation_id"]), **(outcome or {})})
+
+    try:
+        await asyncio.wait_for(sweep(), timeout=budget_seconds)
+    except TimeoutError:
+        logger.warning("AXIOM lock sweep stopped after %.0fs", budget_seconds)
+    return results
 
 
 @activity.defn
 async def list_unresolved_writes(limit: int = 20) -> list[dict[str, Any]]:
-    """Intents left in WRITING or AMBIGUOUS after their lease window: reconcile them by reading."""
+    """Intents left in WRITING or AMBIGUOUS after their lease window: reconcile them by reading.
+    Also gives back AXIOM locks of writes that have since been resolved (bounded, best effort)."""
     settings = get_settings()
+    if settings.axiom_cc_token is not None:
+        await sweep_change_locks()
     connection_pool = await pool()
     rows = await connection_pool.fetch(
         """

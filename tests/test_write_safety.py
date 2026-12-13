@@ -209,7 +209,7 @@ async def test_input_refusals(database: asyncpg.Pool) -> None:
 
 
 async def test_production_needs_flag_and_consumes_then_refunds_authorization(
-    database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+    database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch, axiom: object
 ) -> None:
     assert (await reserve("m1", mode="PRODUCTION_APPROVED"))["reason"] == (
         "PRODUCTION_WRITES_DISABLED"
@@ -246,7 +246,7 @@ async def test_production_needs_flag_and_consumes_then_refunds_authorization(
 
 
 async def test_applied_write_keeps_its_authorization(
-    database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+    database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch, axiom: object
 ) -> None:
     monkeypatch.setenv("ALLOW_PRODUCTION_WRITES", "true")
     get_settings.cache_clear()
@@ -264,6 +264,8 @@ async def test_applied_write_keeps_its_authorization(
         "leases_released": 2,
         "authorization_refunded": False,
         "state": "APPLIED",
+        # An applied but unvalidated write keeps the site locked for every agent.
+        "change_lock": {"released": False, "reason": "KEPT_UNRESOLVED:APPLIED"},
     }
     assert await database.fetchval("SELECT used_mutations FROM write_authorizations") == 1
 

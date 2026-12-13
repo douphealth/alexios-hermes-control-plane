@@ -69,3 +69,25 @@ async def database(
     finally:
         await db.close_pools()
         get_settings.cache_clear()
+
+
+@pytest.fixture
+def axiom(monkeypatch: pytest.MonkeyPatch) -> Iterator[object]:
+    """An in-memory GitHub double for the AXIOM ledger (protocol axiom-cc v1), wired to the real
+    protocol client: create-only refs (422 on conflict), matching-refs and issue comments."""
+    import axiom_cc_mock
+
+    from alexios_hermes_control_plane import axiom_cc
+
+    server, state, url = axiom_cc_mock.start()
+    monkeypatch.setattr(axiom_cc, "API", url)
+    monkeypatch.setenv("AXIOM_CC_TOKEN", "test-token")
+    monkeypatch.setenv("AXIOM_CC_REPO", "douphealth/hermes-config-001")
+    monkeypatch.setenv("AXIOM_CC_LEDGER_ISSUE", "6")
+    monkeypatch.setenv("AXIOM_CC_TIMEOUT_SECONDS", "5")
+    get_settings.cache_clear()
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        get_settings.cache_clear()

@@ -34,12 +34,15 @@ async def test_legacy_histories_replay_on_current_code(fixture: str) -> None:
 
 async def run(mode: str, **scenario: Any) -> dict[str, Any]:
     fakes.reset(**scenario)
-    async with await WorkflowEnvironment.start_time_skipping() as env, Worker(
-        env.client,
-        task_queue="t",
-        workflows=[AutonomousGrowthWorkflow, fakes.FakePortfolioWorkflow],
-        activities=fakes.ACTIVITIES,
-        workflow_runner=UnsandboxedWorkflowRunner(),
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        Worker(
+            env.client,
+            task_queue="t",
+            workflows=[AutonomousGrowthWorkflow, fakes.FakePortfolioWorkflow],
+            activities=fakes.ACTIVITIES,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
     ):
         result: dict[str, Any] = await env.client.execute_workflow(
             "AutonomousGrowthWorkflow",
