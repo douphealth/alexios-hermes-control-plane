@@ -142,6 +142,12 @@ class Settings(BaseSettings):
     coordination_edit_days: int = Field(default=3, ge=1, le=60)
     # GA4/Bing evidence from the ACE repository's committed exports (activities/ace_exports.py).
     ace_exports_enabled: bool = True
+    # AEO Engine evidence and edit history from its public repository's committed data
+    # (activities/engine_evidence.py, services/engine_logs.py); read-only, the token is optional.
+    aeo_engine_repo: str = "douphealth/aeo-optimization"
+    engine_evidence_enabled: bool = True
+    # Days past a file's own cadence after which its evidence is flagged stale.
+    engine_evidence_stale_days: int = Field(default=3, ge=1, le=30)
 
     # Index Engine dashboard read API (READ_TOKEN); unset = the integration is reported unavailable.
     index_engine_url: str | None = None

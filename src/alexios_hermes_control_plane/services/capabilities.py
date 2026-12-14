@@ -81,6 +81,15 @@ def capabilities(settings: Settings) -> list[dict[str, Any]]:
             "COORDINATION_ENABLED=false",
         ),
         _entry(
+            "aeo_engine_evidence",
+            "evidence",
+            settings.engine_evidence_enabled,
+            f"committed data in {settings.aeo_engine_repo}: data/geo, data/actions.json, "
+            "data/impact, data/revenue, data/recovery, contracts/ownership.yaml "
+            "(activities/engine_evidence.py, services/engine_logs.py)",
+            "ENGINE_EVIDENCE_ENABLED=false",
+        ),
+        _entry(
             "backlink_command_center",
             "evidence",
             False,
