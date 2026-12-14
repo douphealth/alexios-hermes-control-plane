@@ -161,6 +161,13 @@ class Settings(BaseSettings):
     engine_evidence_enabled: bool = True
     # Days past a file's own cadence after which its evidence is flagged stale.
     engine_evidence_stale_days: int = Field(default=3, ge=1, le=30)
+    # Hermes's own production writes follow the AEO Engine's contracts/ownership.yaml: a reserved
+    # write to a scope another engine owns, or with the contract unreadable, is refused (fail
+    # closed; services/write_ownership.py). false turns only that check off (rollback lever).
+    ownership_enforced: bool = True
+    # Share of newly detected opportunities held out for measurement (never authorized, never
+    # dispatched), drawn once per opportunity from a salted hash; 0 disables new holdouts.
+    holdout_fraction: float = Field(default=0.2, ge=0.0, le=1.0)
 
     # Index Engine dashboard read API (READ_TOKEN); unset = the integration is reported unavailable.
     index_engine_url: str | None = None

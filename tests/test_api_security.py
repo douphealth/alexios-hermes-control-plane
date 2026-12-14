@@ -513,6 +513,28 @@ async def test_opportunity_decisions_follow_the_lifecycle(api: httpx.AsyncClient
     assert missing.status_code == 404
 
 
+async def test_a_holdout_is_refused_authorization_with_a_clear_reason(
+    api: httpx.AsyncClient,
+) -> None:
+    pool = await db.pool()
+    await _seed_opportunity(pool)
+    await pool.execute(
+        "UPDATE opportunities SET holdout=true, dispatch_state='HELD_OUT', scope='content', "
+        "owner_engine='aeo' WHERE opportunity_id='opp-1'"
+    )
+    body = {"decision": "AUTHORIZED", "note": "go ahead"}
+    refused = await api.post("/v1/opportunities/opp-1/decision", json=body, headers=auth())
+    assert refused.status_code == 409
+    assert "held out for measurement" in refused.json()["detail"]
+    listed = (await api.get("/v1/opportunities", headers=auth(READER))).json()["opportunities"]
+    assert listed[0]["holdout"] is True and listed[0]["dispatch_state"] == "HELD_OUT"
+    assert listed[0]["owner_engine"] == "aeo" and listed[0]["scope"] == "content"
+    assert listed[0]["dispatch_ref"] is None and listed[0]["completed_ref"] is None
+    summary = (await api.get("/v1/console/summary", headers=auth(READER))).json()
+    assert summary["approvals"] == [] and summary["top_missions"] == []
+    assert [o["opportunity_id"] for o in summary["opportunities"]] == ["opp-1"]
+
+
 async def test_status_and_learning_need_auth_and_report_ledger_records(
     api: httpx.AsyncClient,
 ) -> None:

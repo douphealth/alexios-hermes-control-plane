@@ -1,3 +1,4 @@
+import asyncio
 from decimal import Decimal
 from typing import Any
 
@@ -9,6 +10,7 @@ from alexios_hermes_control_plane.models.registry import ModelRegistry
 from alexios_hermes_control_plane.prompts import PROMPT_VERSION
 from alexios_hermes_control_plane.services import (
     calibration,
+    dispatch,
     inference,
     learning,
     opportunities,
@@ -19,7 +21,13 @@ from alexios_hermes_control_plane.services.fingerprint import analysis_fingerpri
 from alexios_hermes_control_plane.services.identity import site_key
 from alexios_hermes_control_plane.services.ledger import Ledger
 from alexios_hermes_control_plane.services.materiality import item_site, signature
+from alexios_hermes_control_plane.services.ownership import Ownership
 from alexios_hermes_control_plane.services.pricing import cost_usd, parse_pricing
+
+# Bounds inside ledger_prepare_analysis (30 s start-to-close): a fresh read of the ownership
+# contract, and reading the engines' edit logs for completion.
+OWNERSHIP_SECONDS = 5.0
+DISPATCH_SECONDS = 10.0
 
 
 async def _get_ledger() -> Ledger:
@@ -237,15 +245,21 @@ async def ledger_plan_site_analysis(
 
 
 async def _record_opportunities(evidence: list[dict[str, Any]]) -> dict[str, Any]:
-    """Deterministic RECOVERY/GROWTH/MONETIZATION detection on this run's stored evidence.
+    """Deterministic RECOVERY/GROWTH/MONETIZATION detection on this run's stored evidence, then
+    routing of authorized opportunities to the engine that owns them (services/dispatch.py).
 
-    Detection never blocks the analysis: a failure is reported in the result and logged.
+    Neither blocks the analysis: a failure is reported in the result and logged. Each network
+    step is bounded (the activity has 30 seconds in all).
     """
+    settings = get_settings()
     try:
         # Stored matched-control calibration (services/calibration.py); None: priors alone.
         calibrated = await calibration.load_for_pathways()
         detected, covered = pathways.detect(evidence, calibrated)
-        counts: dict[str, Any] = await opportunities.record_detected(detected, covered)
+        owners = await _ownership(settings, evidence, any(o.get("scope") for o in detected))
+        counts: dict[str, Any] = await opportunities.record_detected(
+            detected, covered, owners=owners, holdout_fraction=settings.holdout_fraction
+        )
         counts["lifecycle"] = await learning.advance_from_outcomes()
     except Exception as exc:  # noqa: BLE001 - detection is advisory to this run
         activity.logger.warning("opportunity detection failed: %s", type(exc).__name__)
@@ -254,7 +268,33 @@ async def _record_opportunities(evidence: list[dict[str, Any]]) -> dict[str, Any
     counts["calibrated"] = sum(
         1 for item in detected if (item["observed"].get("calibration") or {}).get("applied")
     )
+    counts["ownership_version"] = owners.version if owners is not None else None
+    counts["dispatch"] = await _dispatch(settings, evidence, owners)
     return counts
+
+
+async def _ownership(
+    settings: Settings, evidence: list[dict[str, Any]], fetch: bool
+) -> Ownership | None:
+    try:
+        return await asyncio.wait_for(
+            dispatch.ownership_for_run(settings, evidence, fetch=fetch), OWNERSHIP_SECONDS
+        )
+    except Exception as exc:  # noqa: BLE001 - unknown ownership leaves owner_engine None
+        activity.logger.warning("ownership contract not read: %s", type(exc).__name__)
+        return None
+
+
+async def _dispatch(
+    settings: Settings, evidence: list[dict[str, Any]], owners: Ownership | None
+) -> dict[str, Any]:
+    try:
+        routed = await dispatch.route(settings, evidence, owners)
+        done = await asyncio.wait_for(dispatch.complete(settings), DISPATCH_SECONDS)
+    except Exception as exc:  # noqa: BLE001 - routing is advisory to this run
+        activity.logger.warning("opportunity dispatch failed: %s", type(exc).__name__)
+        return {"error": type(exc).__name__}
+    return {**routed, **done}
 
 
 async def _budget_state(settings: Settings) -> dict[str, Any] | None:

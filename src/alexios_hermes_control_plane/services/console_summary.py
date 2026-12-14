@@ -33,11 +33,13 @@ async def core(settings: Settings) -> dict[str, Any]:
     )
     unresolved = set(control_state["unresolved_states"])
     attention = [w for w in writes if w["state"] in unresolved]
-    missions = [o for o in open_items if o["state"] in MISSION_STATES]
+    # A holdout is never offered for authorization nor worked on (services/opportunities.py).
+    actionable = [o for o in open_items if not o.get("holdout")]
+    missions = [o for o in actionable if o["state"] in MISSION_STATES]
     return {
         "blockers": blockers(settings, control_state, attention, health, spend),
         "top_missions": missions[:3],
-        "approvals": [o for o in open_items if o["state"] == "PRIORITIZED"],
+        "approvals": [o for o in actionable if o["state"] == "PRIORITIZED"],
         "opportunities": open_items,
         "results": results,
         "model_spend": {

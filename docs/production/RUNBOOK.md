@@ -59,6 +59,8 @@ key even if it is compromised.
 | `AUTONOMOUS_GROWTH_ENABLED`, `AUTONOMOUS_GROWTH_MODE`, `AUTONOMOUS_GROWTH_INTERVAL_HOURS`, `AUTONOMOUS_MEASUREMENT_HOUR_UTC` | Schedules. Disabled or unsafe settings pause them |
 | `WORDPRESS_SITES_JSON`, `WORDPRESS_STAGING_SITES_JSON` | Production and staging registries (staging hosts must differ from public hosts) |
 | `ALLOW_PRODUCTION_WRITES` | Hard gate. Production writes also need a per-site authorization (section 5) |
+| `OWNERSHIP_ENFORCED` | Default `true`. A production write is refused when the ownership contract gives its scope to another engine (`OWNED_BY:<engine>:<scope>`; TITLE and CONTENT are scope `content`, the AEO Engine's in contract v3) or cannot be read (`OWNERSHIP_UNKNOWN:<why>`). Section 4, "Ownership". `false` turns off only this check |
+| `HOLDOUT_FRACTION` | Default `0.2`: share of newly detected opportunities held out for measurement (`0` to `1`; `0` draws no new holdouts) |
 | `WORDPRESS_PAUSED_SITES` | Sites whose posts belong to another engine |
 | `AHCP_IMAGE_TAG` | Image tag for api/worker/scheduler/migrate (default `local`) |
 
@@ -206,6 +208,43 @@ docker compose run --rm scheduler ahcp-learning-refresh --dry-run   # live sourc
 docker compose logs --since 25h scheduler | grep 'learning refresh'
 ```
 
+### Ownership, dispatch and holdouts
+
+Hermes plans and measures; the engine that owns a scope in the ownership contract
+(`contracts/ownership.yaml` in `AEO_ENGINE_REPO`) does the work. Hermes writes nothing to another
+engine or repository: routing and completion are rows in `opportunities` and `opportunity_events`
+(actor `dispatch`). Each opportunity records its `scope` and `owner_engine` (empty when the
+contract was not readable or the scope has no single owner; filled in on a later run).
+
+After an analysis run records its detections, it routes AUTHORIZED opportunities whose owner is
+another engine (highest priority first, at most 100 per run, never a holdout) and checks the
+owners' edit logs. Bounded (contract read 5 s, completion 10 s); a failure shows only as
+`"dispatch": {"error": "<type>"}` in the `opportunities` result of the `ledger_prepare_analysis`
+activity (worker log `opportunity dispatch failed`) and never loses the detections.
+
+| `dispatch_state` | Meaning | What happens next |
+|---|---|---|
+| `NOT_DISPATCHED` | Not handed over: not authorized yet, or the owner is unknown | Handed over at the first analysis run after authorization |
+| `DISPATCHED` | An AEO Engine queue row (`data/actions.json`) on the same canonical page with the same scope, or the row the opportunity was raised from. `dispatch_ref` is `aeo:data/actions.json#<id>` (the engine has no per-item link) | The AEO Engine does it (auto) or asks its owner (owner rows) |
+| `NEEDS_OWNER_ACTION` | No matching queue row: ACE and the Index Engine publish no queue Hermes reads, or the AEO Engine has not queued it. The instruction (title, page, acceptance criteria) is the latest note in the opportunity's History | Pass it to the owner engine. Re-checked every run; becomes `DISPATCHED` when the engine queues it |
+| `COMPLETED_BY_OWNER` | The owner's edit log shows an edit on the same page in the same scope (an edit kind the contract does not map, e.g. ACE's, counts when it is compatible with the scope: `affiliate_link_added` for `affiliate_links`) on or after the authorization day. State `VALIDATED`; `completed_ref` names the edit | MEASURING and LEARNED as for any validated opportunity |
+| `HELD_OUT` | Drawn into the measurement holdout | Never authorized or handed over |
+
+Holdouts: at first detection a share `HOLDOUT_FRACTION` of new opportunities is drawn from a salted
+hash of site, canonical URL and code (deterministic; never redrawn, also not when the fraction
+changes). Each draw is an `opportunity_events` note (actor `holdout`). A holdout is excluded from
+approvals and missions, the console shows no Authorize button for it,
+`POST /v1/opportunities/{id}/decision` with `AUTHORIZED` answers 409, and the database refuses the
+state change (CHECK `opportunities_holdout_never_acted_on`). Rejecting it is allowed.
+
+Hermes's own production writes follow the contract (`OWNERSHIP_ENFORCED`). Before every
+`PRODUCTION_APPROVED` write the contract is read from GitHub (not from stored evidence; cached up
+to 10 minutes per process). TITLE (the post title) and CONTENT (the post body) are scope `content`.
+If another engine owns it the write is not made (`NOT_APPLIED`, detail `OWNED_BY:<engine>:content`)
+and the autonomous cycle skips such candidates before reserving them; if the contract cannot be
+read, has an unknown version or several owners for the scope, the write is refused too
+(`OWNERSHIP_UNKNOWN:<why>`). Staging writes (`STAGING`, staging acceptance) are not checked.
+
 ## 5. Controls (scope `controls:write`)
 
 | Action | Request |
@@ -274,6 +313,9 @@ timeout. Activities still running at the deadline are cancelled and retried by t
 | Integration FAILED/DEGRADED on the console | `docker compose run --rm scheduler ahcp-probe-integrations`; the error names the HTTP status, never the credential |
 | Credential exposed (in a repo, log or chat) | Revoke it at the provider first (WordPress: Users → Profile → Application Passwords → Revoke), issue a new one, put it in `.env.worker` (never `.env`), `docker compose up -d worker scheduler`, run the probe; then remove the copy from the source and ask the repository owner about a history purge |
 | Learning `did` NOT_COMPUTED or `last_attempt` FAILED | `docker compose logs scheduler \| grep 'learning refresh'`; `ahcp-learning-refresh --dry-run` shows which source fails; the previous calibration stays in force |
+| `OWNED_BY:aeo:content` on production writes | Expected under contract v3: the AEO Engine owns post content. Authorize the opportunity instead; it is handed to the AEO Engine (section 4, "Ownership") |
+| `OWNERSHIP_UNKNOWN:<why>` on production writes | The contract was not readable (`HTTP_404`, `READ_FAILED_*`) or not understood: check `AEO_ENGINE_REPO` and `COORDINATION_TOKEN`. Writes stay refused until it reads |
+| Opportunities stay `NEEDS_OWNER_ACTION` | Pass the History instruction to the owner engine; completion is read from its edit log, nothing is sent to it |
 | `temporal` unhealthy | `docker compose logs temporal-schema temporal`; 503 from the healthcheck means PostgreSQL is unreachable |
 
 ## 8. Temporal cutover (SQLite → PostgreSQL)

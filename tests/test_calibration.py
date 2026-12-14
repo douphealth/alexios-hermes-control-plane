@@ -180,8 +180,8 @@ async def test_compute_stores_the_run_and_the_calibration(
 ) -> None:
     report = await _computed(database)
     assert report["status"] == "OK"
-    assert report["holdouts"]["status"] == "NOT_AVAILABLE"
-    assert "holdouts not available" in report["holdouts"]["note"]
+    # Fixture opportunities were never drawn (holdout_at NULL): no holdout comparison.
+    assert report["holdouts"]["status"] == "NO_ASSIGNMENTS"
     assert report["sources"]["hermes_ledger"] == {"status": "read", "edits": 3, "rolled_back": 1}
     coverage = report["coverage"]
     assert coverage["edit_records"] == TREATED + 3 and coverage["edits"] == TREATED + 3
@@ -299,31 +299,43 @@ async def test_report_before_any_run(database: asyncpg.Pool) -> None:
     assert await calibration.load_for_pathways() is None
 
 
-async def test_holdouts_are_feature_detected(
+async def test_holdouts_compare_only_opportunities_that_were_drawn(
     database: asyncpg.Pool, sources: list[SourceRead]
 ) -> None:
-    try:
-        await database.execute("ALTER TABLE opportunities ADD COLUMN holdout boolean")
-        none = await _computed(database)
-        assert none["holdouts"]["status"] == "NO_ASSIGNMENTS"
-        await database.execute(
-            "UPDATE opportunities SET holdout = (target LIKE '%/t-0/' OR target LIKE '%/t-1/') "
-            "WHERE code = 'LOW_CTR'"
-        )
-        holdouts = (await calibration.compute(get_settings(), [SITE], today=END))["holdouts"]
-        assert holdouts["status"] == "COMPUTED" and holdouts["assigned"] == TREATED
-        assert holdouts["anchor"] == "first_seen_at (no holdout_at column)"
-        one = holdouts["windows"][0]
-        # Every fixture URL was edited by ACE after its anchor: both holdouts are contaminated.
-        assert (one["holdout"], one["dispatched"], one["contaminated"]) == (0, 4, 2)
-        assert one["dispatched_edited"] == 4
-        assert one["clicks_per_week"]["verdict"] == "INSUFFICIENT_DATA"
-        await database.execute("ALTER TABLE opportunities ADD COLUMN holdout_at timestamptz")
-        anchored = (await calibration.compute(get_settings(), [SITE], today=END))["holdouts"]
-        assert anchored["anchor"] == "holdout_at (else first_seen_at)"
-    finally:
-        await database.execute("ALTER TABLE opportunities DROP COLUMN IF EXISTS holdout_at")
-        await database.execute("ALTER TABLE opportunities DROP COLUMN IF EXISTS holdout")
+    none = await _computed(database)
+    assert none["holdouts"]["status"] == "NO_ASSIGNMENTS"  # holdout=false, never drawn
+    held = "(target LIKE '%/t-0/' OR target LIKE '%/t-1/')"
+    await database.execute(
+        f"UPDATE opportunities SET holdout = {held}, holdout_at = first_seen_at, "
+        f"dispatch_state = CASE WHEN {held} THEN 'HELD_OUT' ELSE 'NOT_DISPATCHED' END "
+        "WHERE code = 'LOW_CTR'"
+    )
+    holdouts = (await calibration.compute(get_settings(), [SITE], today=END))["holdouts"]
+    assert holdouts["status"] == "COMPUTED" and holdouts["assigned"] == TREATED
+    assert holdouts["anchor"].startswith("holdout_at")
+    one = holdouts["windows"][0]
+    # Every fixture URL was edited by ACE after its anchor: both holdouts are contaminated.
+    assert (one["holdout"], one["dispatched"], one["contaminated"]) == (0, 4, 2)
+    assert one["dispatched_edited"] == 4
+    assert one["clicks_per_week"]["verdict"] == "INSUFFICIENT_DATA"
+    # A row that was never drawn is not in the worked-on arm, although its holdout is false.
+    await database.execute("UPDATE opportunities SET holdout_at = NULL WHERE target LIKE '%/t-2/'")
+    fewer = (await calibration.compute(get_settings(), [SITE], today=END))["holdouts"]
+    assert fewer["assigned"] == TREATED - 1 and fewer["windows"][0]["dispatched"] == 3
+
+
+async def test_holdouts_need_the_draw_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A database with `holdout` but no `holdout_at` cannot tell drawn rows from the rest."""
+
+    class OnlyHoldout:
+        async def fetch(self, query: str, *args: Any) -> list[dict[str, str]]:
+            return [{"column_name": "holdout"}]
+
+    async def pool() -> OnlyHoldout:
+        return OnlyHoldout()
+
+    monkeypatch.setattr(calibration.db, "pool", pool)
+    assert await calibration.holdout_units() == ("NOT_AVAILABLE", None, [])
 
 
 async def test_detection_in_the_ledger_activity_reads_the_calibration(

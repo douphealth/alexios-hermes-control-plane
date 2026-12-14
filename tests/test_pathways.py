@@ -194,7 +194,7 @@ async def test_lifecycle_supersedes_only_where_the_detector_ran(database: None) 
     )
     found, covered = pathways.detect([_technical()])
     first = await opportunities.record_detected(found, covered)
-    assert first == {"created": 2, "refreshed": 0, "superseded": 0}
+    assert first == {"created": 2, "refreshed": 0, "superseded": 0, "held_out": 0}
     states = {r["code"]: r["state"] for r in await opportunities.listing(None, 50, None)}
     assert states == {"URL_ERROR": "PRIORITIZED", "NOINDEX_IN_SITEMAP": "PRIORITIZED"}
 
@@ -203,7 +203,7 @@ async def test_lifecycle_supersedes_only_where_the_detector_ran(database: None) 
     # The technical detector ran again and the 404 is gone -> only that one is superseded.
     fixed = [o for o in found if o["code"] != "URL_ERROR"]
     again = await opportunities.record_detected(fixed, covered)
-    assert again == {"created": 0, "refreshed": 1, "superseded": 1}
+    assert again == {"created": 0, "refreshed": 1, "superseded": 1, "held_out": 0}
     states = {r["code"]: r["state"] for r in await opportunities.listing(None, 50, None)}
     assert states == {"URL_ERROR": "SUPERSEDED", "NOINDEX_IN_SITEMAP": "PRIORITIZED"}
 

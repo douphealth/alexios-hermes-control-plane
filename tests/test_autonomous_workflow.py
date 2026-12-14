@@ -1,7 +1,9 @@
 """AutonomousGrowthWorkflow on the Temporal time-skipping server.
 
-* Replay: histories recorded from the pre-reservation workflow code (tests/fixtures, made with
-  scripts/record_autonomous_history.py) must replay deterministically on the current code.
+* Replay: histories recorded from earlier workflow code (tests/fixtures, made with
+  scripts/record_autonomous_history.py) must replay deterministically on the current code:
+  autonomous_v1_* before write reservations, autonomous_v2_* before the candidate guard received
+  the run mode (patch "candidate-guard-mode"). A history recorded on the current code replays too.
 * v2 path: writes go reserve -> apply once -> reconcile -> validate -> rollback -> release.
 """
 
@@ -20,7 +22,7 @@ from alexios_hermes_control_plane.workflows.autonomous import AutonomousGrowthWo
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-@pytest.mark.parametrize("fixture", sorted(p.name for p in FIXTURES.glob("autonomous_v1_*.json")))
+@pytest.mark.parametrize("fixture", sorted(p.name for p in FIXTURES.glob("autonomous_v*.json")))
 async def test_legacy_histories_replay_on_current_code(fixture: str) -> None:
     history = WorkflowHistory.from_json(
         "autonomous-legacy", (FIXTURES / fixture).read_text(encoding="utf-8")
@@ -145,3 +147,51 @@ async def test_draft_mode_never_reserves_or_writes() -> None:
     assert calls("reserve_write") == [] and calls("wordpress_apply") == []
     assert calls("list_unresolved_writes") == []
     assert len(result["implementation_plans"]) == 1
+
+
+async def test_production_candidate_guard_gets_the_mode_and_skips_owned_writes_early() -> None:
+    result = await run("PRODUCTION_APPROVED", candidate_refusal="OWNED_BY:aeo:content")
+    assert fakes.CANDIDATE_MODES == ["PRODUCTION_APPROVED"]
+    assert [s["reason"] for s in result["execution_skips"]] == ["OWNED_BY:aeo:content"]
+    # Skipped before any baseline read, reservation, lock or write.
+    assert calls("capture_gsc_baselines") == [] and calls("reserve_write") == []
+    assert calls("wordpress_apply_reserved") == [] and result["mutation_receipts"] == []
+
+
+async def test_staging_candidate_guard_gets_the_mode_and_still_writes() -> None:
+    result = await run("STAGING", candidate_refusal="OWNED_BY:aeo:content")
+    assert fakes.CANDIDATE_MODES == ["STAGING"]
+    assert [r["status"] for r in result["mutation_receipts"]] == ["VALIDATED"]
+
+
+async def test_a_history_recorded_on_the_current_code_replays() -> None:
+    fakes.reset()
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        Worker(
+            env.client,
+            task_queue="t",
+            workflows=[AutonomousGrowthWorkflow, fakes.FakePortfolioWorkflow],
+            activities=fakes.ACTIVITIES,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
+    ):
+        handle = await env.client.start_workflow(
+            "AutonomousGrowthWorkflow",
+            {"objective": "grow", "mode": "PRODUCTION_APPROVED", "max_interventions": 1},
+            id=f"wf-{uuid.uuid4().hex[:8]}",
+            task_queue="t",
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+    markers = [
+        e.marker_recorded_event_attributes.details["patch-data"].payloads[0].data
+        for e in history.events
+        if e.HasField("marker_recorded_event_attributes")
+    ]
+    assert any(b'"candidate-guard-mode"' in m for m in markers)
+    replayer = Replayer(
+        workflows=[AutonomousGrowthWorkflow, fakes.FakePortfolioWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    )
+    await replayer.replay_workflow(history)

@@ -56,6 +56,8 @@ def _sha(label: str) -> str:
 OPPORTUNITIES: list[dict[str, Any]] = [
     {
         "opportunity_id": "opp-fx-sitemap",
+        "scope": "sitemap_indexability",
+        "owner_engine": "index-engine",
         "pathway": "RECOVERY",
         "code": "SITEMAP_ERROR",
         "site_id": SHOES,
@@ -75,6 +77,8 @@ OPPORTUNITIES: list[dict[str, Any]] = [
     },
     {
         "opportunity_id": "opp-fx-ctr",
+        "scope": "seo_titles_descriptions",
+        "owner_engine": "aeo",
         "pathway": "GROWTH",
         "code": "CTR_BELOW_EXPECTED",
         "site_id": GARDEN,
@@ -94,6 +98,8 @@ OPPORTUNITIES: list[dict[str, Any]] = [
     },
     {
         "opportunity_id": "opp-fx-affiliate",
+        "scope": "affiliate_links",
+        "owner_engine": "ace",
         "pathway": "MONETIZATION",
         "code": "AFFILIATE_LINK_ROT",
         "site_id": SHOES,
@@ -113,6 +119,8 @@ OPPORTUNITIES: list[dict[str, Any]] = [
     },
     {
         "opportunity_id": "opp-fx-schema",
+        "scope": "answerability",
+        "owner_engine": "aeo",
         "pathway": "GROWTH",
         "code": "FAQ_SCHEMA_MISSING",
         "site_id": TOOLS,
@@ -128,6 +136,8 @@ OPPORTUNITIES: list[dict[str, Any]] = [
     },
     {
         "opportunity_id": "opp-fx-redirects",
+        "scope": "canonical_redirect_index_recovery",
+        "owner_engine": "index-engine",
         "pathway": "RECOVERY",
         "code": "REDIRECT_CHAIN",
         "site_id": GARDEN,
@@ -146,10 +156,25 @@ OPPORTUNITIES: list[dict[str, Any]] = [
             ("detector", "DISCOVERED", "EVIDENCE_VERIFIED"),
             ("detector", "EVIDENCE_VERIFIED", "PRIORITIZED"),
             ("owner", "PRIORITIZED", "AUTHORIZED"),
+            (
+                "dispatch",
+                "AUTHORIZED",
+                "AUTHORIZED",
+                "[fixture] NEEDS_OWNER_ACTION: Index Engine owns "
+                "`canonical_redirect_index_recovery` (ownership contract v3); Index Engine "
+                "publishes no queue Hermes reads. Ask Index Engine to take it: [fixture] Collapse "
+                "a three-hop redirect chain "
+                f"(https://{GARDEN}/compost/). Done when: one redirect hop at most. Hermes changes "
+                "nothing here and marks it done when Index Engine's edit log shows a "
+                "`canonical_redirect_index_recovery` edit on this page.",
+            ),
         ],
+        "dispatch_state": "NEEDS_OWNER_ACTION",
     },
     {
         "opportunity_id": "opp-fx-thin",
+        "scope": "content",
+        "owner_engine": "aeo",
         "pathway": "GROWTH",
         "code": "THIN_CONTENT",
         "site_id": TOOLS,
@@ -170,6 +195,105 @@ OPPORTUNITIES: list[dict[str, Any]] = [
             ("owner", "PRIORITIZED", "REJECTED"),
         ],
     },
+    {
+        "opportunity_id": "opp-fx-heldout",
+        "pathway": "GROWTH",
+        "code": "NOT_ANSWER_FIRST",
+        "scope": "answerability",
+        "owner_engine": "aeo",
+        "site_id": GARDEN,
+        "target": f"https://{GARDEN}/pruning-roses/",
+        "title": "[fixture] Held out: put the answer first on the rose pruning guide",
+        "state": "PRIORITIZED",
+        "reason_codes": ["NOT_ANSWER_FIRST"],
+        "evidence_ids": ["ev-fx-ai-visibility"],
+        "observed": {"answer_first": False},
+        "acceptance_criteria": ["answer_first true for the page"],
+        "scores": (6, 0.3, 0.1, 1.0, 28, 0.1, 5.5),
+        "history": [
+            ("detector", None, "DISCOVERED"),
+            (
+                "holdout",
+                "DISCOVERED",
+                "DISCOVERED",
+                "[fixture] HELD_OUT: drawn into the measurement holdout (HOLDOUT_FRACTION 0.2); "
+                "never authorized or handed to an engine",
+            ),
+            ("detector", "DISCOVERED", "EVIDENCE_VERIFIED"),
+            ("detector", "EVIDENCE_VERIFIED", "PRIORITIZED"),
+        ],
+        "dispatch_state": "HELD_OUT",
+        "holdout": True,
+    },
+    {
+        "opportunity_id": "opp-fx-dispatched",
+        "pathway": "GROWTH",
+        "code": "ENGINE_ACTION_HIGH_VALUE",
+        "scope": "content",
+        "owner_engine": "aeo",
+        "site_id": SHOES,
+        "target": f"https://{SHOES}/trail-shoe-sizing/",
+        "title": "[fixture] Rewrite the trail-shoe sizing table",
+        "state": "AUTHORIZED",
+        "reason_codes": ["AEO_ACTION_P1"],
+        "evidence_ids": ["ev-fx-aeo-actions"],
+        "observed": {"aeo_action_id": 4021},
+        "acceptance_criteria": ["AEO Engine action 4021 closed with evidence or no longer raised"],
+        "scores": (5, 0.3, 0.2, 0.9, 28, 0.1, 3.0),
+        "decided_by": "owner",
+        "decision_note": "[fixture] hand it to the content engine",
+        "history": [
+            ("detector", None, "DISCOVERED"),
+            ("detector", "DISCOVERED", "EVIDENCE_VERIFIED"),
+            ("detector", "EVIDENCE_VERIFIED", "PRIORITIZED"),
+            ("owner", "PRIORITIZED", "AUTHORIZED"),
+            (
+                "dispatch",
+                "AUTHORIZED",
+                "AUTHORIZED",
+                "[fixture] DISPATCHED: this opportunity is AEO Engine queue item #4021. Hermes "
+                "changes nothing; completion is read from the AEO Engine's edit log.",
+            ),
+        ],
+        "dispatch_state": "DISPATCHED",
+        "dispatch_ref": "aeo:data/actions.json#4021",
+    },
+    {
+        "opportunity_id": "opp-fx-done",
+        "pathway": "GROWTH",
+        "code": "AI_CRAWLER_BLOCKED",
+        "scope": "answerability",
+        "owner_engine": "aeo",
+        "site_id": TOOLS,
+        "target": f"https://{TOOLS}/router-bits-explained/",
+        "title": "[fixture] Let AI crawlers read the router bits guide",
+        "state": "VALIDATED",
+        "reason_codes": ["CRAWLERS_BLOCKED"],
+        "evidence_ids": ["ev-fx-ai-visibility"],
+        "observed": {"crawlers_ok": False},
+        "acceptance_criteria": ["crawlers_ok true for the page"],
+        "scores": (5, 0.2, 0.1, 1.0, 14, 0.1, 2.5),
+        "decided_by": "owner",
+        "decision_note": "[fixture] owner engine to fix",
+        "history": [
+            ("detector", None, "DISCOVERED"),
+            ("detector", "DISCOVERED", "EVIDENCE_VERIFIED"),
+            ("detector", "EVIDENCE_VERIFIED", "PRIORITIZED"),
+            ("owner", "PRIORITIZED", "AUTHORIZED"),
+            ("dispatch", "AUTHORIZED", "AUTHORIZED", "[fixture] DISPATCHED: AEO Engine item #77"),
+            ("dispatch", "AUTHORIZED", "EXECUTING", "[fixture] COMPLETED_BY_OWNER"),
+            (
+                "dispatch",
+                "EXECUTING",
+                "VALIDATED",
+                "[fixture] COMPLETED_BY_OWNER: AEO Engine edited this page (faq_schema, "
+                "scope answerability)",
+            ),
+        ],
+        "dispatch_state": "COMPLETED_BY_OWNER",
+        "dispatch_ref": "aeo:data/actions.json#77",
+        "completed_ref": f"aeo:data/fixes/{TOOLS}.json:faq_schema:88@fixture",
+    },
 ]
 
 
@@ -182,9 +306,15 @@ async def _seed(connection: asyncpg.Connection) -> None:
             INSERT INTO opportunities(opportunity_id, pathway, code, site_id, target, title, state,
                 reason_codes, evidence_ids, observed, acceptance_criteria, impact, uncertainty,
                 risk, reversibility, time_to_signal_days, cost, priority, decided_by,
-                decision_note, first_seen_at, last_seen_at, updated_at)
+                decision_note, first_seen_at, last_seen_at, updated_at, scope, owner_engine,
+                dispatch_state, holdout, dispatch_ref, dispatched_at, completed_ref,
+                completed_at)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13,$14,$15,
-                   $16,$17,$18,$19,$20, now() - interval '3 days', now(), now())
+                   $16,$17,$18,$19,$20, now() - interval '3 days', now(), now(), $21, $22, $23,
+                   $24, $25,
+                   CASE WHEN $23 IN ('DISPATCHED', 'NEEDS_OWNER_ACTION', 'COMPLETED_BY_OWNER')
+                        THEN now() - interval '1 day' END,
+                   $26, CASE WHEN $26::text IS NULL THEN NULL ELSE now() - interval '2 hours' END)
             """,
             item["opportunity_id"],
             item["pathway"],
@@ -206,8 +336,14 @@ async def _seed(connection: asyncpg.Connection) -> None:
             priority,
             item.get("decided_by"),
             item.get("decision_note"),
+            item["scope"],
+            item["owner_engine"],
+            item.get("dispatch_state", "NOT_DISPATCHED"),
+            item.get("holdout", False),
+            item.get("dispatch_ref"),
+            item.get("completed_ref"),
         )
-        for step, (actor, before, after) in enumerate(item["history"]):
+        for step, (actor, before, after, *note) in enumerate(item["history"]):
             await connection.execute(
                 "INSERT INTO opportunity_events(opportunity_id, from_state, to_state, actor, note, "
                 "at) VALUES($1,$2,$3,$4,$5, now() - make_interval(hours => $6))",
@@ -215,7 +351,11 @@ async def _seed(connection: asyncpg.Connection) -> None:
                 before,
                 after,
                 actor,
-                item.get("decision_note") if actor != "detector" else "[fixture] detector step",
+                note[0]
+                if note
+                else item.get("decision_note")
+                if actor != "detector"
+                else "[fixture] detector step",
                 72 - step,
             )
 

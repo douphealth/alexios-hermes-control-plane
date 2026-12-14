@@ -13,10 +13,13 @@ from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 import pytest
+from engine_fixtures import OWNERSHIP_YAML
 from wp_fake import PRODUCTION_SITES, STAGING_SITES, TARGET, FakeWordPress
 
 from alexios_hermes_control_plane.activities import wordpress, write_safety
 from alexios_hermes_control_plane.config import get_settings
+from alexios_hermes_control_plane.services import write_ownership
+from alexios_hermes_control_plane.services.ownership import Ownership, parse_ownership
 from alexios_hermes_control_plane.services.page_signals import PageSignals
 
 NEW_TITLE = "Best Running Shoes (2026): 9 Picks Compared"
@@ -231,6 +234,84 @@ async def test_lock_lost_before_the_write_is_refused_at_the_boundary(
     )
     assert receipt["status"] == "NOT_APPLIED" and receipt["detail"] == "CHANGE_LOCK_NOT_HELD"
     assert wp.posts == []
+
+
+# ---------------------------------------------------------------- ownership contract
+
+
+def _contract(monkeypatch: pytest.MonkeyPatch, text: str | None, why: str = "HTTP_404") -> None:
+    async def load(settings: object) -> Ownership:
+        if text is None:
+            raise write_ownership.OwnershipUnknown(why)
+        return parse_ownership(text)
+
+    monkeypatch.setattr(write_ownership, "load_contract", load)
+
+
+async def _reserved(snap: dict[str, Any]) -> int:
+    reservation = await write_safety.reserve_write(
+        {
+            "workflow_id": "wf",
+            "mode": "PRODUCTION_APPROVED",
+            "mutation": mutation(),
+            "snapshot": snap,
+        }
+    )
+    assert reservation["reserved"], reservation
+    return int(reservation["fencing_token"])
+
+
+@pytest.mark.parametrize(
+    ("contract", "detail"),
+    [
+        (OWNERSHIP_YAML, "OWNED_BY:aeo:content"),  # the real shape: the AEO Engine owns content
+        (None, "OWNERSHIP_UNKNOWN:HTTP_404"),  # unreadable or unknown version: fail closed
+    ],
+)
+async def test_production_write_the_contract_does_not_give_hermes_is_refused(
+    wp: FakeWordPress,
+    production: asyncpg.Pool,
+    axiom: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    contract: str | None,
+    detail: str,
+) -> None:
+    snap = await wordpress.wordpress_read_target_v2(
+        "gearuptofit.com", TARGET, "PRODUCTION_APPROVED"
+    )
+    token = await _reserved(snap)
+    _contract(monkeypatch, contract)
+    receipt = await wordpress.wordpress_apply_reserved(
+        mutation(), snap, "PRODUCTION_APPROVED", token
+    )
+    assert receipt["status"] == "NOT_APPLIED" and receipt["detail"] == detail
+    assert wp.posts == [] and wp.title == "Best Running Shoes"
+    assert await state_of(production) == "RESERVED"  # the write never began
+
+
+async def test_ownership_enforced_false_lets_the_other_checks_decide(
+    wp: FakeWordPress, production: asyncpg.Pool, axiom: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = await wordpress.wordpress_read_target_v2(
+        "gearuptofit.com", TARGET, "PRODUCTION_APPROVED"
+    )
+    token = await _reserved(snap)
+    _contract(monkeypatch, OWNERSHIP_YAML)
+    monkeypatch.setenv("OWNERSHIP_ENFORCED", "false")
+    get_settings.cache_clear()
+    receipt = await wordpress.wordpress_apply_reserved(
+        mutation(), snap, "PRODUCTION_APPROVED", token
+    )
+    assert receipt["status"] == "APPLIED" and wp.title == NEW_TITLE
+
+
+async def test_staging_writes_are_not_held_to_the_live_contract(
+    staging_wp: FakeWordPress, database: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _contract(monkeypatch, OWNERSHIP_YAML)
+    snap, token = await staged(staging_wp)
+    receipt = await wordpress.wordpress_apply_reserved(mutation(), snap, "STAGING", token)
+    assert receipt["status"] == "APPLIED" and staging_wp.title == NEW_TITLE
 
 
 async def test_unresolved_write_keeps_the_lock_until_resolved(

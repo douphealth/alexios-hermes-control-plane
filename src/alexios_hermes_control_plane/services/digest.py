@@ -97,7 +97,7 @@ async def _approvals_waiting() -> int:
     connection_pool = await pool()
     return int(
         await connection_pool.fetchval(
-            "SELECT count(*) FROM opportunities WHERE state = 'PRIORITIZED'"
+            "SELECT count(*) FROM opportunities WHERE state = 'PRIORITIZED' AND NOT holdout"
         )
     )
 

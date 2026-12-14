@@ -4,7 +4,8 @@ Execution modes are typed (`RunMode`). READ_ONLY and DRAFT never write. STAGING 
 only
 through WORDPRESS_STAGING_SITES_JSON (a different host from the public site); PRODUCTION_APPROVED
 writes only through WORDPRESS_SITES_JSON, with ALLOW_PRODUCTION_WRITES, a consumed production
-authorization and a reservation (activities/write_safety.py).
+authorization and a reservation (activities/write_safety.py), and only to a scope the portfolio's
+ownership contract does not give another engine (services/write_ownership.py, fail closed).
 
 Every write: canonical target identity (the post's own link is the target URL), the content version
 captured in the snapshot is re-read and compared immediately before the write, a deterministic
@@ -35,7 +36,7 @@ from alexios_hermes_control_plane.schemas.execution import (
     WordPressMutation,
     WordPressSnapshot,
 )
-from alexios_hermes_control_plane.services import change_control, content_guard
+from alexios_hermes_control_plane.services import change_control, content_guard, write_ownership
 from alexios_hermes_control_plane.services.http import shared_client
 from alexios_hermes_control_plane.services.identity import (
     canonical_path,
@@ -419,6 +420,11 @@ async def wordpress_apply_reserved(
         return receipt("NOT_APPLIED", detail=f"SITE_CONFIG: {exc}")
 
     if run_mode == RunMode.PRODUCTION_APPROVED:
+        # The ownership contract names one writer per scope; Hermes writes none another engine
+        # owns, and none at all while the contract cannot be read (services/write_ownership.py).
+        owned = await write_ownership.write_refusal(get_settings(), mutation.mutation_type)
+        if owned:
+            return receipt("NOT_APPLIED", detail=owned)
         lock_problem = await _change_lock_problem(mutation.mutation_id)
         if lock_problem:
             return receipt("NOT_APPLIED", detail=lock_problem)

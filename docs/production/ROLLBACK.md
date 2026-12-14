@@ -28,8 +28,8 @@ AHCP_IMAGE_TAG=<previous-sha> docker compose --env-file .env up -d --no-build ap
 Workflow compatibility:
 - Each workflow change on this branch is behind a `workflow.patched` marker
   (`write-reservations-v2`, `analysis-efficiency-v1`, `index-engine-evidence-v1`,
-  `skip-paused-site`, `ace-exports-evidence-v1`, `per-site-analysis-v1`). New code replays
-  histories from old code (tested with recorded histories in `tests/fixtures`).
+  `skip-paused-site`, `ace-exports-evidence-v1`, `per-site-analysis-v1`, `candidate-guard-mode`). New code
+  replays histories from old code (tested with recorded histories in `tests/fixtures`).
 - Per-site analysis (`per-site-analysis-v1`) stores findings labelled `reused_from_run_id` and a
   `site_analysis` block in run results, which code from before it cannot read back when it reuses
   such a run. It is off by default; if it was turned on, turn it off without a rollback by setting
@@ -57,6 +57,13 @@ Feature flags that turn a part off without a rollback (`.env`, then `up -d worke
 `AUTONOMOUS_GROWTH_ENABLED=false`, `ALLOW_PRODUCTION_WRITES=false` (the default). The opportunity
 detectors and outcome learning only record rows; they never write to WordPress.
 
+`OWNERSHIP_ENFORCED=false` lifts only the ownership check on production writes (RUNBOOK section 4,
+"Ownership"): use it if the contract check wrongly blocks writes, with `ALLOW_PRODUCTION_WRITES`,
+the per-site authorization and the kill switch still in force; set it back to `true` after. It
+does not touch routing: dispatch only records rows in Hermes's own tables and has no flag (to stop
+it, roll back the image). `HOLDOUT_FRACTION=0` draws no new holdouts; existing holdouts stay held
+out (their opportunities can still be rejected, never authorized).
+
 ## 3. Schema
 
 Migrations are additive (new tables, columns and indexes); older code ignores them, so an image
@@ -64,7 +71,11 @@ rollback does not need a schema rollback. Recent additions: `009_inference_gatew
 attempts, cache, budgets), `010_health_and_opportunities` (integration health, opportunities and
 their events), `011_console_sessions` (console sessions; dropping its rows only signs everyone out),
 `012_inference_cached_tokens` (`cache_write_tokens` on inference attempts; older code leaves it
-NULL), `013_digest_log` (one row per daily digest), `015_learning_calibration` (cached learning
+NULL), `013_digest_log` (one row per daily digest), `014_opportunity_dispatch` (opportunity scope, owner engine, dispatch state and references,
+holdout flag, two CHECK constraints and a partial index; every new column is nullable or has a
+default). Code older than 014 ignores those columns: it records `NOT_DISPATCHED` and no holdout,
+stops routing, and its attempt to authorize a held-out opportunity fails at the database
+(CHECK `opportunities_holdout_never_acted_on`) instead of answering 409. `015_learning_calibration` (cached learning
 runs and the calibration of pathway priorities, see below). There are no down migrations. Never
 edit an applied
 migration (`ahcp-migrate` refuses to run). To undo data, restore a dump:

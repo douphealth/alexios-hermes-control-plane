@@ -56,7 +56,8 @@ METHOD_ID = (
     f"n >= {learning.MIN_N}, baseline >= {MIN_BASELINE_CLICKS:g} click/week"
 )
 HOLDOUTS_NOT_AVAILABLE = (
-    "holdouts not available: this database has no opportunities.holdout column (migration 014)"
+    "holdouts not available: this database has no opportunities.holdout/holdout_at columns "
+    "(migration 014)"
 )
 
 
@@ -234,8 +235,10 @@ async def opportunity_links() -> dict[tuple[str, str], list[causal.OpportunityLi
 
 
 async def holdout_units() -> tuple[str, str | None, list[causal.HoldoutUnit]]:
-    """(status, anchor description, units). The holdout column comes from migration 014 (the
-    dispatch workstream); it is feature-detected, never assumed."""
+    """(status, anchor description, units). Only opportunities that took part in the holdout draw
+    (`holdout_at` set, migration 014) are units: one detected before holdouts existed, or with
+    HOLDOUT_FRACTION 0, has holdout=false without having been randomized, and would bias the
+    worked-on arm. The columns are feature-detected, never assumed."""
     connection_pool = await db.pool()
     columns = {
         row["column_name"]
@@ -245,18 +248,12 @@ async def holdout_units() -> tuple[str, str | None, list[causal.HoldoutUnit]]:
             "AND column_name IN ('holdout', 'holdout_at')"
         )
     }
-    if "holdout" not in columns:
+    if columns != {"holdout", "holdout_at"}:
         return "NOT_AVAILABLE", None, []
-    if "holdout_at" in columns:
-        anchor_sql, anchor = (
-            "coalesce(holdout_at, first_seen_at)",
-            "holdout_at (else first_seen_at)",
-        )
-    else:
-        anchor_sql, anchor = "first_seen_at", "first_seen_at (no holdout_at column)"
+    anchor = "holdout_at (the draw); opportunities never drawn are left out"
     rows = await connection_pool.fetch(
-        f"SELECT opportunity_id, site_id, target, code, holdout, {anchor_sql} AS anchor "
-        "FROM opportunities WHERE holdout IS NOT NULL ORDER BY opportunity_id"
+        "SELECT opportunity_id, site_id, target, code, holdout, holdout_at AS anchor "
+        "FROM opportunities WHERE holdout_at IS NOT NULL ORDER BY opportunity_id"
     )
     units = [
         causal.HoldoutUnit(
