@@ -61,11 +61,13 @@ class OpenAIResponsesAdapter[T: BaseModel](ModelAdapter[T]):
             input_tokens=getattr(usage, "input_tokens", None) if usage else None,
             output_tokens=getattr(usage, "output_tokens", None) if usage else None,
             total_tokens=getattr(usage, "total_tokens", None) if usage else None,
-            cached_input_tokens=_cached_tokens(usage),
+            cached_input_tokens=_input_detail(usage, "cached_tokens"),
+            cache_write_tokens=_input_detail(usage, "cache_write_tokens"),
         )
 
 
-def _cached_tokens(usage: object) -> int | None:
+def _input_detail(usage: object, name: str) -> int | None:
+    """ResponseUsage.input_tokens_details.{cached_tokens, cache_write_tokens} (openai SDK types)."""
     details = getattr(usage, "input_tokens_details", None) if usage else None
-    value = getattr(details, "cached_tokens", None) if details else None
-    return value if isinstance(value, int) else None
+    value = getattr(details, name, None) if details else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None

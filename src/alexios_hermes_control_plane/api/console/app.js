@@ -950,6 +950,9 @@
       ['Calls refused (budget, cap or circuit breaker)', String(m.refused)],
       ['Calls failed', String(m.failed)],
       ['Tokens charged', String(m.tokens)],
+      ['Input tokens served from the provider cache', m.cached_input_share === null || m.cached_input_share === undefined
+        ? 'not reported by any provider today'
+        : `${num(m.cached_input_share * 100, 1)}% (${m.cached_input_tokens} tokens, ${m.cache_reported_calls} calls reporting)`],
     ]), muted('Counted from the inference ledger since 00:00 UTC.'));
     fill('runs', list(s.recent_runs, (run) => {
       const out = h('div', { class: 'run-record' });

@@ -58,7 +58,9 @@ detectors and outcome learning only record rows; they never write to WordPress.
 Migrations are additive (new tables, columns and indexes); older code ignores them, so an image
 rollback does not need a schema rollback. Recent additions: `009_inference_gateway` (inference
 attempts, cache, budgets), `010_health_and_opportunities` (integration health, opportunities and
-their events), `011_console_sessions` (console sessions; dropping its rows only signs everyone out). There are no down migrations. Never edit an applied
+their events), `011_console_sessions` (console sessions; dropping its rows only signs everyone out),
+`012_inference_cached_tokens` (`cache_write_tokens` on inference attempts; older code leaves it
+NULL). There are no down migrations. Never edit an applied
 migration (`ahcp-migrate` refuses to run). To undo data, restore a dump:
 
 ```bash

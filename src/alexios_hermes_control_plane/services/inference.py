@@ -10,8 +10,10 @@ Per call, in order:
 4. Budget reservation in one serialized PostgreSQL transaction, before the call: daily USD, daily
    tokens, per-run USD and per-role 24h caps. It fails closed: an unpriced model under a USD
    budget, an exceeded cap or an unreachable database means no call.
-5. The provider call, then accounting: actual usage priced from MODEL_PRICING_JSON; unknown usage
-   is charged at the reservation; a request the provider rejected before work (4xx) costs 0.
+5. The provider call, then accounting: actual usage priced from MODEL_PRICING_JSON (input tokens
+   the provider served from its prompt cache at cached_input_per_mtok, which defaults to the full
+   input price; reservations always assume no cache); unknown usage is charged at the
+   reservation; a request the provider rejected before work (4xx) costs 0.
 Every step writes one row to inference_attempts. Reservations a crashed worker left behind stay
 charged (ABANDONED) and never silently free budget.
 """
@@ -35,7 +37,7 @@ from alexios_hermes_control_plane import db
 from alexios_hermes_control_plane.config import Settings, get_settings
 from alexios_hermes_control_plane.models.base import Invocation
 from alexios_hermes_control_plane.models.registry import ModelRegistry, ModelTarget
-from alexios_hermes_control_plane.services.pricing import Price, parse_pricing
+from alexios_hermes_control_plane.services.pricing import Price, parse_pricing, usd
 
 logger = logging.getLogger("ahcp.inference")
 
@@ -152,11 +154,10 @@ def price_for(model: str, pricing: dict[str, Price]) -> Price | None:
     return pricing.get(model)
 
 
-def _usd(input_tokens: int, output_tokens: int, price: Price) -> Decimal:
-    total = (Decimal(input_tokens) * price[0] + Decimal(output_tokens) * price[1]) / Decimal(
-        1_000_000
-    )
-    return total.quantize(Decimal("0.000001"))
+def _usd(
+    input_tokens: int, output_tokens: int, price: Price, cached_input_tokens: int | None = None
+) -> Decimal:
+    return usd(input_tokens, output_tokens, price, cached_input_tokens)
 
 
 # --- circuit breaker (per worker process) -------------------------------------------------------
@@ -514,7 +515,10 @@ async def _settle_success(
     known = isinstance(invocation.input_tokens, int) and isinstance(invocation.output_tokens, int)
     if known and reservation.price is not None:
         cost: Decimal | None = _usd(
-            int(invocation.input_tokens or 0), int(invocation.output_tokens or 0), reservation.price
+            int(invocation.input_tokens or 0),
+            int(invocation.output_tokens or 0),
+            reservation.price,
+            invocation.cached_input_tokens,
         )
         basis = "ACTUAL_USAGE"
     elif known:
@@ -530,7 +534,7 @@ async def _settle_success(
         UPDATE inference_attempts
            SET state='SUCCEEDED', input_tokens=$2, cached_input_tokens=$3, output_tokens=$4,
                total_tokens=$5, cost_usd=$6, cost_basis=$7, latency_ms=$8,
-               provider_request_id=$9, finished_at=now()
+               provider_request_id=$9, cache_write_tokens=$10, finished_at=now()
          WHERE attempt_id=$1::uuid
         """,
         attempt_id,
@@ -542,8 +546,26 @@ async def _settle_success(
         basis,
         invocation.latency_ms,
         invocation.provider_request_id,
+        invocation.cache_write_tokens,
     )
     return cost
+
+
+async def settled_cost(provider_request_id: str) -> tuple[bool, Decimal | None]:
+    """(found, cost) of the successful attempt that made this provider request: the gateway's
+    price, cached input included. Not found means the caller prices the tokens itself."""
+    connection_pool = await db.pool()
+    row = await connection_pool.fetchrow(
+        """
+        SELECT cost_usd FROM inference_attempts
+         WHERE provider_request_id = $1 AND state = 'SUCCEEDED'
+         ORDER BY finished_at DESC LIMIT 1
+        """,
+        provider_request_id,
+    )
+    if row is None:
+        return False, None
+    return True, Decimal(str(row["cost_usd"])) if row["cost_usd"] is not None else None
 
 
 async def _settle_failure(
@@ -706,13 +728,24 @@ async def spend_today() -> dict[str, Any]:
                count(*) FILTER (WHERE state = 'SUCCEEDED') AS calls,
                count(*) FILTER (WHERE state IN ('CACHE_HIT', 'SHARED_HIT', 'SKIPPED')) AS avoided,
                count(*) FILTER (WHERE state = 'REFUSED') AS refused,
-               count(*) FILTER (WHERE state = 'FAILED') AS failed
+               count(*) FILTER (WHERE state = 'FAILED') AS failed,
+               count(*) FILTER (WHERE state = 'SUCCEEDED' AND input_tokens IS NOT NULL
+                                  AND cached_input_tokens IS NOT NULL) AS cache_reported,
+               sum(input_tokens) FILTER (WHERE state = 'SUCCEEDED' AND input_tokens IS NOT NULL
+                                  AND cached_input_tokens IS NOT NULL) AS cache_basis_input,
+               sum(least(cached_input_tokens, input_tokens))
+                   FILTER (WHERE state = 'SUCCEEDED' AND input_tokens IS NOT NULL
+                             AND cached_input_tokens IS NOT NULL) AS cached_input
           FROM inference_attempts
          WHERE created_at >= {_DAY_START}
         """,
         list(_CHARGED),
     )
     legacy = Decimal(str(await connection_pool.fetchval(_LEGACY_SPEND_TODAY)))
+    # Cached share only over calls whose provider reported cached tokens: a provider that does
+    # not report them is missing data, not a 0% cache hit. None when no call reported them.
+    basis = int(row["cache_basis_input"] or 0)
+    cached = int(row["cached_input"] or 0)
     return {
         "usd": str(max(Decimal(str(row["usd"])), legacy)),
         "tokens": int(row["tokens"]),
@@ -720,6 +753,9 @@ async def spend_today() -> dict[str, Any]:
         "avoided": int(row["avoided"]),
         "refused": int(row["refused"]),
         "failed": int(row["failed"]),
+        "cache_reported_calls": int(row["cache_reported"]),
+        "cached_input_tokens": cached if row["cache_reported"] else None,
+        "cached_input_share": round(cached / basis, 4) if basis > 0 else None,
     }
 
 

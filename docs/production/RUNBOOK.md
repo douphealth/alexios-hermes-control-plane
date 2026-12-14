@@ -51,7 +51,7 @@ key even if it is compromised.
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_ALLOWED_USER_IDS` | Telegram needs all three |
 | `GSC_SERVICE_ACCOUNT_FILE`, `GSC_FINAL_LAG_DAYS` | Search Console evidence; windows end `lag` days ago (final data only) |
 | `INDEX_ENGINE_URL`, `INDEX_ENGINE_READ_TOKEN` | Index Engine read-only evidence (the GET-only `READ_TOKEN`, never `ENGINE_TOKEN`) |
-| `MODEL_PRICING_JSON`, `MODEL_DAILY_BUDGET_USD` | Cost accounting and a daily cap (the cap requires prices) |
+| `MODEL_PRICING_JSON`, `MODEL_DAILY_BUDGET_USD` | Cost accounting and a daily cap (the cap requires prices). Per model `input_per_mtok`, `output_per_mtok` and optionally `cached_input_per_mtok` for input the provider served from its prompt cache (default: the input price). The console's inference card and `model_spend` in `/v1/console/summary` show the cached share of input tokens over calls whose provider reported it |
 | `ANALYSIS_REUSE_MAX_AGE_HOURS` | Reuse an identical earlier analysis (default 20; 0 disables) |
 | `ANALYSIS_MATERIALITY_MAX_AGE_HOURS`, `ANALYSIS_PER_SITE_ENABLED` | Reuse an analysis whose evidence changed only immaterially (default 72; 0 disables), and re-analyse only the sites whose own evidence changed, carrying the other sites' findings forward (default true; the run's `site_analysis` and notes say which) |
 | `AUTONOMOUS_GROWTH_ENABLED`, `AUTONOMOUS_GROWTH_MODE`, `AUTONOMOUS_GROWTH_INTERVAL_HOURS`, `AUTONOMOUS_MEASUREMENT_HOUR_UTC` | Schedules. Disabled or unsafe settings pause them |

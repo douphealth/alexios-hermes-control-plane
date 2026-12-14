@@ -33,13 +33,22 @@ async def ledger_create_run(run_id: str, objective: str, mode: str) -> None:
 
 @activity.defn
 async def ledger_record_agent_result(run_id: str, result: dict[str, Any]) -> None:
-    pricing = parse_pricing(get_settings().model_pricing_json)
-    cost = cost_usd(
-        str(result.get("model", "")),
-        result.get("input_tokens"),
-        result.get("output_tokens"),
-        pricing,
+    """Record an agent result with its cost: the gateway's settled price for its provider request
+    (cached input priced as configured), else its tokens at the full input price."""
+    request_id = result.get("provider_request_id")
+    found, cost = (
+        await inference.settled_cost(request_id)
+        if isinstance(request_id, str) and request_id
+        else (False, None)
     )
+    if not found:
+        pricing = parse_pricing(get_settings().model_pricing_json)
+        cost = cost_usd(
+            str(result.get("model", "")),
+            result.get("input_tokens"),
+            result.get("output_tokens"),
+            pricing,
+        )
     if cost is not None:
         result = {**result, "cost_usd": str(cost)}
     await (await _get_ledger()).record_agent_result(run_id, result)
