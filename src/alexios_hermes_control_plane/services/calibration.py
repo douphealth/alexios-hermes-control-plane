@@ -149,8 +149,10 @@ def for_pathways(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]
 
 
 async def load_for_pathways() -> dict[str, dict[str, Any]] | None:
-    """The stored calibration by opportunity code, or None when there is none or it cannot be
-    read (detection then runs on the priors alone)."""
+    """The stored calibration by opportunity code, or None when there is none, it cannot be read
+    or LEARNING_CALIBRATION_ENABLED is false (detection then runs on the priors alone)."""
+    if not get_settings().learning_calibration_enabled:
+        return None
     try:
         rows = await (await db.pool()).fetch(
             "SELECT dimension, engine, group_key, window_weeks, n, effect_mean, effect_low, "

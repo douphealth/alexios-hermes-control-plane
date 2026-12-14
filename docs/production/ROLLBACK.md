@@ -90,9 +90,10 @@ docker compose --env-file .env up -d api worker scheduler
 ```
 
 Migration 015 (`learning_runs`, `learning_calibration`) is safe to leave in place under an older
-image: nothing older reads it. To stop calibration from changing priorities without a deploy,
-empty the calibration (detection then uses the priors alone; the next daily run refills it, so
-also roll back the image if it must stay off):
+image: nothing older reads it. To stop calibration from changing priorities, set
+`LEARNING_CALIBRATION_ENABLED=false` and `docker compose up -d worker` (detection then uses the
+priors alone; the learning run still computes and reports). Without a restart, empty the
+calibration instead (the next daily run refills it):
 
 ```bash
 docker compose exec -T postgres psql -U postgres hermes_control_plane \

@@ -176,7 +176,7 @@ def test_pathways_applies_a_calibrated_multiplier_only_where_it_may() -> None:
 
 
 async def test_compute_stores_the_run_and_the_calibration(
-    database: asyncpg.Pool, sources: list[SourceRead]
+    database: asyncpg.Pool, sources: list[SourceRead], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     report = await _computed(database)
     assert report["status"] == "OK"
@@ -220,6 +220,12 @@ async def test_compute_stores_the_run_and_the_calibration(
     assert loaded is not None and set(loaded) == {"LOW_CTR"}
     assert loaded["LOW_CTR"]["multiplier"] == EXPECTED_MULTIPLIER
     assert loaded["LOW_CTR"]["window_weeks"] == 4 and loaded["LOW_CTR"]["n"] == TREATED
+    # The rollback lever: stored, reported, but priorities fall back to the priors.
+    monkeypatch.setenv("LEARNING_CALIBRATION_ENABLED", "false")
+    get_settings.cache_clear()
+    assert await calibration.load_for_pathways() is None
+    monkeypatch.delenv("LEARNING_CALIBRATION_ENABLED")
+    get_settings.cache_clear()
 
     result = await learning.report()
     assert result["did"]["status"] == "OK" and result["did"]["run_id"] == run_id

@@ -61,6 +61,7 @@ key even if it is compromised.
 | `ALLOW_PRODUCTION_WRITES` | Hard gate. Production writes also need a per-site authorization (section 5) |
 | `OWNERSHIP_ENFORCED` | Default `true`. A production write is refused when the ownership contract gives its scope to another engine (`OWNED_BY:<engine>:<scope>`; TITLE and CONTENT are scope `content`, the AEO Engine's in contract v3) or cannot be read (`OWNERSHIP_UNKNOWN:<why>`). Section 4, "Ownership". `false` turns off only this check |
 | `HOLDOUT_FRACTION` | Default `0.2`: share of newly detected opportunities held out for measurement (`0` to `1`; `0` draws no new holdouts) |
+| `LEARNING_CALIBRATION_ENABLED` | Default `true`: matched-control calibration adjusts pathway priorities. `false` keeps the priors; the daily learning run still computes and reports |
 | `WORDPRESS_PAUSED_SITES` | Sites whose posts belong to another engine |
 | `AHCP_IMAGE_TAG` | Image tag for api/worker/scheduler/migrate (default `local`) |
 
