@@ -10,7 +10,7 @@ from engine_fixtures import OWNERSHIP_YAML, SITE, actions, files, geo, impact, r
 
 from alexios_hermes_control_plane.activities import engine_evidence
 from alexios_hermes_control_plane.config import get_settings
-from alexios_hermes_control_plane.services import ownership, repo_files
+from alexios_hermes_control_plane.services import integration_probes, ownership, repo_files
 from alexios_hermes_control_plane.services.materiality import material_changes, signature
 
 TODAY = date(2026, 12, 14)
@@ -253,3 +253,44 @@ async def test_disabled_reads_nothing(
     get_settings.cache_clear()
     result = await engine_evidence.collect_engine_evidence([{"site": SITE}])
     assert result["evidence"] == [] and served["seen"] == []
+
+
+async def test_probe_needs_a_real_fresh_read(
+    served: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PORTFOLIO_SITES_JSON", json.dumps([{"site": SITE, "name": "x"}]))
+    get_settings.cache_clear()
+    [fresh] = await integration_probes.probe_aeo_engine(get_settings())
+    assert fresh["integration"] == "aeo_engine" and fresh["status"] == "VERIFIED"
+    assert "1 fresh" in fresh["detail"] and "ownership v3" in fresh["detail"]
+    reads = len(served["seen"])
+    [again] = await integration_probes.probe_aeo_engine(get_settings())
+    assert again["status"] == "VERIFIED" and len(served["seen"]) == 2 * reads  # never cached
+
+    served["files"][f"data/geo/{SITE}.json"] = json.dumps(geo(updated="2026-01-01")).encode()
+    [stale] = await integration_probes.probe_aeo_engine(get_settings())
+    assert stale["status"] == "DEGRADED" and "stale: x.test" in stale["detail"]
+
+    monkeypatch.setenv(
+        "PORTFOLIO_SITES_JSON",
+        json.dumps([{"site": SITE, "name": "x"}, {"site": "y.test", "name": "y"}]),
+    )
+    get_settings.cache_clear()
+    served["files"]["data/geo/y.test.json"] = json.dumps(geo()).encode()
+    [mixed] = await integration_probes.probe_aeo_engine(get_settings())
+    assert mixed["status"] == "DEGRADED" and "1 fresh, 1 stale" in mixed["detail"]
+
+    served["files"]["contracts/ownership.yaml"] = b"version: 9\n"
+    served["files"][f"data/geo/{SITE}.json"] = json.dumps(geo()).encode()
+    [refused] = await integration_probes.probe_aeo_engine(get_settings())
+    assert refused["status"] == "DEGRADED" and "unknown ownership version" in refused["detail"]
+    assert "read-only-secret" not in json.dumps([fresh, stale, mixed, refused])
+
+    served["files"].clear()
+    [down] = await integration_probes.probe_aeo_engine(get_settings())
+    assert down["status"] == "FAILED"
+
+    monkeypatch.setenv("ENGINE_EVIDENCE_ENABLED", "false")
+    get_settings.cache_clear()
+    [off] = await integration_probes.probe_aeo_engine(get_settings())
+    assert off["status"] == "NOT_CONFIGURED"

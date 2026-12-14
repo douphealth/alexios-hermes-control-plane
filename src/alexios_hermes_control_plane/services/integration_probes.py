@@ -245,6 +245,77 @@ async def probe_ace_exports(settings: Settings) -> list[Result]:
     return results
 
 
+async def probe_aeo_engine(settings: Settings) -> list[Result]:
+    """A real, uncached read of every portfolio site's AI-visibility file (written daily) and of the
+    ownership matrix: VERIFIED when every file read is fresh and the matrix version is known,
+    DEGRADED when one is stale, failed or refused, FAILED when no AI-visibility file was read."""
+    from alexios_hermes_control_plane.activities import engine_evidence
+    from alexios_hermes_control_plane.prompts.portfolio_context import load_portfolio_sites
+    from alexios_hermes_control_plane.services.ownership import (
+        PATH,
+        OwnershipError,
+        parse_ownership,
+    )
+
+    if not settings.engine_evidence_enabled:
+        return [_result("aeo_engine", "*", "NOT_CONFIGURED", "ENGINE_EVIDENCE_ENABLED=false")]
+    names = sorted(
+        {
+            site_key(str(s.get("site") or ""))
+            for s in load_portfolio_sites(settings.portfolio_sites_json)
+        }
+        - {""}
+    )
+    template = engine_evidence.SITE_FILES["ai_visibility"]
+    paths = {template.format(site=name): name for name in names}
+    started = time.monotonic()
+    files, missing, errors = await engine_evidence.read_files(
+        settings.aeo_engine_repo,
+        [PATH, *paths],
+        settings.coordination_token,
+        purpose="integration-probe",
+        cache={},
+    )
+    ms = int((time.monotonic() - started) * 1000)
+    today = datetime.now(UTC).date()
+    fresh: list[str] = []
+    stale: list[str] = []
+    failed = [e.removeprefix("engine_evidence: ")[:120] for e in errors]
+    for path, name in paths.items():
+        if path not in files:
+            continue
+        doc = engine_evidence._decode(files[path])
+        updated = doc.get("updated") if isinstance(doc, dict) else None
+        if not isinstance(doc, dict) or not isinstance(doc.get("ai_visibility"), dict):
+            failed.append(f"{name}:no ai_visibility")
+            continue
+        state = engine_evidence.provenance(
+            path, updated, "geo", "ai_visibility", today, settings.engine_evidence_stale_days
+        )
+        (stale if state["stale"] else fresh).append(name)
+    matrix = "ownership matrix not read"
+    if PATH in files:
+        try:
+            owners = parse_ownership((files[PATH] or b"").decode("utf-8", "replace"))
+            matrix = f"ownership v{owners.version}"
+        except OwnershipError as exc:
+            failed.append(f"{PATH}:{str(exc)[:80]}")
+    elif PATH in missing:
+        failed.append(f"{PATH}:HTTP 404")
+    not_published = [paths[p] for p in missing if p in paths]
+    detail = f"{len(fresh)} fresh, {len(stale)} stale, {len(not_published)} not published; {matrix}"
+    if stale:
+        detail += f"; stale: {', '.join(stale)}"
+    if not_published:
+        detail += f"; not published: {', '.join(not_published)}"
+    if failed:
+        detail += f"; failed: {', '.join(failed)}"
+    status = "VERIFIED" if fresh and not stale and not failed else "DEGRADED"
+    if not fresh and not stale:
+        status = "FAILED"  # nothing current or old could be read: the integration is down
+    return [_result("aeo_engine", "*", status, f"{settings.aeo_engine_repo}: {detail}", ms)]
+
+
 async def probe_models(settings: Settings) -> list[Result]:
     """Models are judged by real calls the gateway recorded, never by configured keys."""
     connection_pool = await db.pool()
@@ -320,6 +391,7 @@ PROBES: dict[str, Callable[[Settings], Awaitable[list[Result]]]] = {
     "wordpress": probe_wordpress,
     "gsc": probe_gsc,
     "ga4_bing": probe_ace_exports,
+    "aeo_engine": probe_aeo_engine,
     "axiom": probe_axiom,
     "index_engine": probe_index_engine,
     "models": probe_models,
