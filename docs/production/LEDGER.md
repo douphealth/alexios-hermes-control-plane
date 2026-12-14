@@ -115,3 +115,33 @@ One line per verified fact or decision; newest last. No secrets.
   Critical/High with a fix available 0 (were 23 High); 3 Critical remain, Debian wont-fix.
 - Credential exposure: 2 WordPress application passwords were in hermes-config-001 MEMORY files;
   redacted on that repo's branch (3ad53a1). Rotation and history purge are owner actions.
+
+## Learning: matched-control DiD and calibration (verified 2026-12-14)
+- services/causal.py (5573df7): difference-in-differences on ACE's weekly Search Console export
+  (weekly data: the edit week is dropped; pre 4 weeks, post 1/2/4 weeks), clean-window rule, up to
+  5 same-site controls unedited by any engine (caliper 0.7 on log clicks and impressions, same
+  position bucket); holdout vs dispatched comparison with contamination excluded and counted.
+- Migration 015 + services/calibration.py (c5ab0dc): learning_runs (cached daily result) and
+  learning_calibration; posterior multiplier 1 + effect/baseline shrunk by n/(n+20), bounded
+  0.5-2.0, n >= 5, baseline >= 1 click/week, else the prior stands; wired into pathways.detect via
+  `observed.calibration`; daily background pass in the scheduler (no workflow change);
+  `opportunities.holdout` (migration 014) is feature-detected.
+- Console (bc6cc1a): DiD table, coverage, holdouts, calibration and method; browser suite 29/29
+  desktop + iPhone 13, 360 px without overflow.
+- Live read-only smoke, 2026-12-14 17:37 UTC (`ahcp-learning-refresh --dry-run`, 9 ACE export
+  sites, edit log since 2026-06-15; Hermes ledger, opportunities and holdouts not read: no
+  production database here). Edit log: 3,097 records (ACE data/edits.csv 2,399 from 2026-11-26,
+  AEO data/fixes 698 from 2026-11-30; Index Engine coord files not published) = 2,992 distinct
+  edits. Export weeks 2026-08-03 .. 2026-11-30 (end 2026-12-06), all 9 sites read.
+  - 1-week window: 75 analysable; excluded: URL not in the export 2,444, post not yet observed
+    247, overlapping edit 202, no controls 24. 2- and 4-week windows: 0 analysable (548 post not
+    yet observed, 2,444 not in export). Every analysable edit is ACE `box_added` from 2026-11-26..29.
+  - ACE box_added, 1 week, n=75 (baseline 0.017 clicks/week, 6.13 impressions/week): clicks/week
+    +0.003 [-0.019, +0.026] INCONCLUSIVE; impressions/week +5.555 [+2.902, +8.207]; CTR +0.538 pp
+    [+0.121, +0.955] (n=31 with a defined CTR); position +4.29 [-1.671, +10.251]
+    (n=31, inconclusive). By site: plantastichaven.com n=42 clicks +0.006 [-0.035, +0.047],
+    impressions +8.282 [+4.358, +12.207]; mysticaldigits.com n=14 and frenchyfab.com n=10
+    clicks 0 [0, 0] (every edit's effect exactly 0); four sites below n=5.
+  - Calibration: no multiplier (baseline below 1 click/week); every pathway prior stands.
+  - Reading: the edited pages barely had search traffic; one post week is all the export allows
+    yet; impressions moved relative to controls, clicks did not. Not a causal claim (RUNBOOK).
