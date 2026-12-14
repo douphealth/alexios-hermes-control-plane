@@ -1,6 +1,6 @@
 """PortfolioOptimizationWorkflow: replay compatibility and model-call avoidance.
 
-* Replay: histories recorded from the pre-patch workflow (scripts/record_portfolio_history.py)
+* Replay: histories recorded from earlier workflow versions (scripts/record_portfolio_history.py)
   replay deterministically on the current code, so in-flight runs keep calling every model.
 * No evidence: no specialist, verifier or judge activity runs; the run says why.
 * Identical inputs: an earlier fully successful analysis is reused explicitly.
@@ -29,7 +29,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 MODEL_ACTIVITIES = ("run_specialist", "run_verifier", "run_judge")
 
 
-@pytest.mark.parametrize("fixture", sorted(p.name for p in FIXTURES.glob("portfolio_v1_*.json")))
+@pytest.mark.parametrize("fixture", sorted(p.name for p in FIXTURES.glob("portfolio_v*_*.json")))
 async def test_legacy_histories_replay_on_current_code(fixture: str) -> None:
     history = WorkflowHistory.from_json(
         "portfolio-legacy", (FIXTURES / fixture).read_text(encoding="utf-8")
