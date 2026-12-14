@@ -12,6 +12,7 @@ from alexios_hermes_control_plane.activities.context import (
     load_context_config,
     registry_configured_roles,
 )
+from alexios_hermes_control_plane.activities.engine_evidence import collect_engine_evidence
 from alexios_hermes_control_plane.activities.evidence import collect_gsc_evidence
 from alexios_hermes_control_plane.activities.implementation import run_implementer
 from alexios_hermes_control_plane.activities.index_engine import collect_index_engine_evidence
@@ -84,6 +85,7 @@ async def main() -> None:
             collect_gsc_evidence,
             collect_index_engine_evidence,
             collect_ace_export_evidence,
+            collect_engine_evidence,
             collect_technical_evidence,
             capture_gsc_baselines,
             record_autonomous_mutation,

@@ -43,7 +43,8 @@ removed, or both mechanisms would start cycles:
 and `... autonomous-measurement`.
 
 Feature flags that turn a part off without a rollback (`.env`, then `up -d worker scheduler`):
-`ACE_EXPORTS_ENABLED=false` (GA4/Bing export evidence and its detectors), `INDEX_ENGINE_URL=` (empty),
+`ACE_EXPORTS_ENABLED=false` (GA4/Bing export evidence and its detectors),
+`ENGINE_EVIDENCE_ENABLED=false` (AEO Engine evidence and its detectors), `INDEX_ENGINE_URL=` (empty),
 `AUTONOMOUS_GROWTH_ENABLED=false`, `ALLOW_PRODUCTION_WRITES=false` (the default). The opportunity
 detectors and outcome learning only record rows; they never write to WordPress.
 

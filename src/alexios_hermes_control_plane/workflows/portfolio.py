@@ -18,6 +18,7 @@ with workflow.unsafe.imports_passed_through():
         load_context_config,
         registry_configured_roles,
     )
+    from alexios_hermes_control_plane.activities.engine_evidence import collect_engine_evidence
     from alexios_hermes_control_plane.activities.evidence import collect_gsc_evidence
     from alexios_hermes_control_plane.activities.index_engine import (
         collect_index_engine_evidence,
@@ -58,6 +59,8 @@ _ANALYSIS_EFFICIENCY = "analysis-efficiency-v1"
 _INDEX_ENGINE_EVIDENCE = "index-engine-evidence-v1"
 # Replay marker: runs started before this patch collect no GA4/Bing export evidence.
 _ACE_EXPORTS_EVIDENCE = "ace-exports-evidence-v1"
+# Replay marker: runs started before this patch collect no AEO Engine evidence.
+_ENGINE_EVIDENCE = "engine-evidence-v1"
 
 
 def _failed_specialist_payload(role: str, exc: BaseException) -> dict[str, Any]:
@@ -344,6 +347,14 @@ class PortfolioOptimizationWorkflow:
                 retry_policy=RetryPolicy(maximum_attempts=2),
             )
             sources.append(cast(dict[str, Any], ace_result))
+        if workflow.patched(_ENGINE_EVIDENCE):
+            engine_result = await workflow.execute_activity(
+                collect_engine_evidence,
+                args=[config_sites],
+                start_to_close_timeout=timedelta(minutes=2),
+                retry_policy=RetryPolicy(maximum_attempts=2),
+            )
+            sources.append(cast(dict[str, Any], engine_result))
         evidence: list[dict[str, Any]] = []
         notes: list[str] = []
         errors: list[str] = []
