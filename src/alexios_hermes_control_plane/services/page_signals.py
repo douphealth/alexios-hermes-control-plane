@@ -78,6 +78,7 @@ class PageSignals:
     x_robots_tag: str | None = None
     content_type: str | None = None
     error: str | None = None
+    truncated: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -101,6 +102,7 @@ async def fetch_signals(
     except httpx.HTTPError as exc:
         signals.error = f"{type(exc).__name__}: {str(exc)[:200]}"
         return signals
+    signals.truncated = result.truncated
     signals.redirects = result.redirects
     signals.final_url = result.final_url
     signals.status = result.status

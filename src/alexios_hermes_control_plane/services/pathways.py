@@ -25,7 +25,7 @@ import statistics
 from collections.abc import Iterable
 from typing import Any
 
-from alexios_hermes_control_plane.services.identity import site_key
+from alexios_hermes_control_plane.services.identity import same_resource, site_aliases, site_key
 
 RECOVERY, GROWTH, MONETIZATION = "RECOVERY", "GROWTH", "MONETIZATION"
 DROP_REL = 0.25
@@ -501,13 +501,20 @@ def _monetization(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(found, key=lambda o: -o["priority"])[:MAX_PER_SITE_CODE]
 
 
-def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
-    """(opportunities, covered (site, code) pairs) from one run's evidence."""
+def detect(
+    evidence: list[dict[str, Any]], sites: list[dict[str, Any]] | None = None
+) -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
+    """Detect by registered domain, joining short-ID and hostname evidence."""
+    aliases = site_aliases(sites or [])
     by_site: dict[str, dict[str, dict[str, Any]]] = {}
     for item in evidence:
         if not isinstance(item, dict) or not item.get("site_id") or not item.get("kind"):
             continue
-        by_site.setdefault(site_key(str(item["site_id"])), {}).setdefault(str(item["kind"]), item)
+        key = site_key(str(item["site_id"]))
+        site = aliases.get(key, key if not aliases else "")
+        if not site:
+            continue
+        by_site.setdefault(site, {}).setdefault(str(item["kind"]), item)
     found: list[dict[str, Any]] = []
     covered: set[tuple[str, str]] = set()
     for site, kinds in sorted(by_site.items()):
@@ -565,5 +572,66 @@ def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tu
             )
         if pages_item:
             found += _growth(site, pages_item)
-    unique = {item["opportunity_id"]: item for item in found}
+    unique = {
+        item["opportunity_id"]: item for item in found if site_key(item["target"]) == item["site_id"]
+    }
     return sorted(unique.values(), key=lambda o: (-o["priority"], o["opportunity_id"])), covered
+
+
+def clearance_targets(
+    evidence: list[dict[str, Any]], sites: list[dict[str, Any]] | None = None
+) -> set[tuple[str, str, str]]:
+    """Only explicit, successful observations can close an incident.
+
+    Top-N, sampled, unavailable and stale evidence cannot prove absence. Growth and
+    revenue incidents stay open until a dedicated measurement or operator resolves them.
+    """
+    aliases = site_aliases(sites or [])
+    cleared: set[tuple[str, str, str]] = set()
+    for item in evidence:
+        if not isinstance(item, dict):
+            continue
+        key = site_key(str(item.get("site_id") or ""))
+        site = aliases.get(key, key if not aliases else "")
+        payload = item.get("payload") or {}
+        if not site or not isinstance(payload, dict) or payload.get("stale"):
+            continue
+        kind = item.get("kind")
+        if kind == "ai_crawler_access":
+            if payload.get("coverage_complete") is True and payload.get("search_blocks") == {}:
+                cleared.add((site, "AI_CRAWLER_BLOCKED", f"https://{site}/"))
+            continue
+        if kind != "technical_health":
+            continue
+        robots = payload.get("robots") or {}
+        robots_ok = robots.get("status") == 200 and not robots.get("error")
+        if robots_ok and robots.get("homepage_allowed_for_googlebot") is True:
+            target = str(robots.get("url") or "")
+            if site_key(target) == site:
+                cleared.add((site, "ROBOTS_BLOCKS_HOMEPAGE", target))
+        for probe in payload.get("probes") or []:
+            if not isinstance(probe, dict):
+                continue
+            url = str(probe.get("url") or "")
+            if (
+                site_key(url) != site
+                or probe.get("status") != 200
+                or probe.get("error")
+                or probe.get("truncated") is not False
+                or probe.get("redirects") != []
+            ):
+                continue
+            cleared.add((site, "URL_ERROR", url))
+            cleared.add((site, "REDIRECT_CHAIN", url))
+            if robots_ok and probe.get("googlebot_allowed") is True:
+                cleared.add((site, "BLOCKED_BY_ROBOTS", url))
+            if "html" not in str(probe.get("content_type") or "").lower():
+                continue
+            if probe.get("noindex") is False:
+                cleared.add((site, "NOINDEX_IN_SITEMAP", url))
+            if probe.get("canonical_count") == 1:
+                cleared.add((site, "MULTIPLE_CANONICALS", url))
+                canonical = probe.get("canonical")
+                if isinstance(canonical, str) and same_resource(canonical, url):
+                    cleared.add((site, "CANONICAL_ELSEWHERE", url))
+    return cleared

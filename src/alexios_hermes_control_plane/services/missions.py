@@ -25,8 +25,16 @@ async def queue(connection: Any, opportunity: dict[str, Any]) -> None:
     brief = {
         key: opportunity[key]
         for key in (
-            "site_id", "target", "code", "pathway", "title", "evidence_ids",
-            "observed", "acceptance_criteria", "decided_by", "decision_note",
+            "site_id",
+            "target",
+            "code",
+            "pathway",
+            "title",
+            "evidence_ids",
+            "observed",
+            "acceptance_criteria",
+            "decided_by",
+            "decision_note",
         )
     }
     await connection.execute(
@@ -34,14 +42,18 @@ async def queue(connection: Any, opportunity: dict[str, Any]) -> None:
         INSERT INTO mission_orders(opportunity_id, proposed_owner, state, brief)
         VALUES($1,$2,$3,$4::jsonb) ON CONFLICT (opportunity_id) DO NOTHING
         """,
-        opportunity["opportunity_id"], owner, state, json.dumps(brief),
+        opportunity["opportunity_id"],
+        owner,
+        state,
+        json.dumps(brief),
     )
 
 
 async def get(opportunity_id: str) -> dict[str, Any] | None:
     row = await (await pool()).fetchrow(
         "SELECT opportunity_id, proposed_owner, state, brief, created_at "
-        "FROM mission_orders WHERE opportunity_id=$1", opportunity_id,
+        "FROM mission_orders WHERE opportunity_id=$1",
+        opportunity_id,
     )
     if row is None:
         return None

@@ -202,7 +202,11 @@ async def test_lifecycle_supersedes_only_where_the_detector_ran(database: None) 
     assert (await opportunities.record_detected([], {("x.test", "LOW_CTR")}))["superseded"] == 0
     # The technical detector ran again and the 404 is gone -> only that one is superseded.
     fixed = [o for o in found if o["code"] != "URL_ERROR"]
-    again = await opportunities.record_detected(fixed, covered)
+    # The omitted URL is not cleared unless it was explicitly verified.
+    missed = await opportunities.record_detected(fixed, covered)
+    assert missed["superseded"] == 0
+    clear = {("x.test", "URL_ERROR", "https://x.test/gone/")}
+    again = await opportunities.record_detected(fixed, covered, clear)
     assert again == {"created": 0, "refreshed": 1, "superseded": 1}
     states = {r["code"]: r["state"] for r in await opportunities.listing(None, 50, None)}
     assert states == {"URL_ERROR": "SUPERSEDED", "NOINDEX_IN_SITEMAP": "PRIORITIZED"}
@@ -226,8 +230,11 @@ async def test_recurrence_preserves_original_incident(database: None) -> None:
     found, covered = pathways.detect([_technical()])
     original = found[0]["opportunity_id"]
     await opportunities.record_detected(found[:1], covered)
-    await opportunities.record_detected([], covered)
-    assert (await opportunities.get(original))["state"] == "SUPERSEDED"
+    item = found[0]
+    clear = {(item["site_id"], item["code"], item["target"])}
+    await opportunities.record_detected([], covered, clear)
+    row = await opportunities.get(original)
+    assert row is not None and row["state"] == "SUPERSEDED"
     await opportunities.record_detected(found[:1], covered)
     rows = await opportunities.listing(None, 10)
     assert {row["state"] for row in rows} == {"SUPERSEDED", "PRIORITIZED"}
@@ -251,3 +258,40 @@ async def test_authorized_evidence_snapshot_is_not_overwritten(database: None) -
     assert row is not None
     assert row["state"] == "AUTHORIZED"
     assert row["evidence_ids"] == item["evidence_ids"]
+
+def test_short_ids_join_with_domain_evidence() -> None:
+    registry = [{"site_id": "x", "site": "x.test"}]
+    technical = {**_technical(), "site_id": "x"}
+    pages = _pages([("https://x.test/gone/", 400, 9000, 3)])
+    found, _ = pathways.detect([technical, pages], registry)
+    broken = next(o for o in found if o["code"] == "URL_ERROR")
+    assert broken["site_id"] == "x.test"
+    assert broken["observed"]["stake"] == 400
+    assert all(o["target"].startswith("https://x.test/") for o in found)
+
+
+def test_clearance_requires_exact_successful_probe() -> None:
+    item = _technical()
+    item["payload"]["probes"] = [
+        {
+            "url": "https://x.test/good/",
+            "status": 200,
+            "redirects": [],
+            "truncated": False,
+            "content_type": "text/html",
+            "canonical_count": 1,
+            "canonical": "https://x.test/good/",
+            "noindex": False,
+        },
+        {"url": "https://x.test/omitted/", "status": None},
+        {
+            "url": "https://x.test/truncated/",
+            "status": 200,
+            "redirects": [],
+            "truncated": True,
+        },
+    ]
+    cleared = pathways.clearance_targets([item])
+    assert ("x.test", "URL_ERROR", "https://x.test/good/") in cleared
+    assert ("x.test", "NOINDEX_IN_SITEMAP", "https://x.test/good/") in cleared
+    assert not any(url.endswith(("omitted/", "truncated/")) for _, _, url in cleared)

@@ -6,6 +6,8 @@ resource. Paths keep their case (WordPress slugs are case-sensitive in the REST 
 """
 
 import hashlib
+from collections.abc import Iterable
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 
@@ -16,6 +18,22 @@ def site_key(value: str) -> str:
         text = urlsplit(text).hostname or ""
     text = text.split("/", 1)[0].split(":", 1)[0]
     return text[4:] if text.startswith("www.") else text
+
+
+def site_aliases(sites: Iterable[dict[str, Any]]) -> dict[str, str]:
+    """Map registered short IDs and domains to a domain; ambiguous IDs fail closed."""
+    candidates: dict[str, set[str]] = {}
+    for site in sites:
+        domain = site_key(str(site.get("site") or ""))
+        if not domain:
+            continue
+        for alias in (domain, site_key(str(site.get("site_id") or ""))):
+            if alias:
+                candidates.setdefault(alias, set()).add(domain)
+    return {
+        alias: next(iter(domains)) if len(domains) == 1 else ""
+        for alias, domains in candidates.items()
+    }
 
 
 def canonical_url(url: str) -> str:

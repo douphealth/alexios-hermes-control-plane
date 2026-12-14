@@ -148,13 +148,15 @@ async def history(opportunity_id: str) -> list[dict[str, Any]]:
 
 
 async def record_detected(
-    detected: list[dict[str, Any]], covered: set[tuple[str, str]]
+    detected: list[dict[str, Any]],
+    covered: set[tuple[str, str]],
+    clearances: set[tuple[str, str, str]] | None = None,
 ) -> dict[str, int]:
     """Insert new detections, refresh known ones, supersede open ones no longer observed.
 
-    `covered` holds (site_id, code) pairs whose detector ran on present evidence this time: only
-    those may be superseded (missing evidence never resolves an opportunity). A new detection
-    whose evidence ids exist is EVIDENCE_VERIFIED and then PRIORITIZED in the same transaction.
+    Detector coverage is not clearance. An incident may be superseded only when the exact
+    (site, code, target) was positively verified clear in this run. A new detection whose
+    evidence ids exist is EVIDENCE_VERIFIED and then PRIORITIZED in the same transaction.
     """
     connection_pool = await pool()
     created = refreshed = superseded = 0
@@ -290,12 +292,16 @@ async def record_detected(
                 )
                 refreshed += 1
         rows = await connection.fetch(
-            "SELECT opportunity_id, site_id, code, state FROM opportunities "
+            "SELECT opportunity_id, site_id, code, target, state FROM opportunities "
             "WHERE state = ANY($1::text[]) ORDER BY opportunity_id FOR UPDATE",
             list(SUPERSEDABLE),
         )
         for row in rows:
-            if row["opportunity_id"] in seen or (row["site_id"], row["code"]) not in covered:
+            if (
+                row["opportunity_id"] in seen
+                or (row["site_id"], row["code"]) not in covered
+                or (row["site_id"], row["code"], row["target"]) not in (clearances or set())
+            ):
                 continue
             changed = await connection.fetchval(
                 "UPDATE opportunities SET state='SUPERSEDED', updated_at=now() "

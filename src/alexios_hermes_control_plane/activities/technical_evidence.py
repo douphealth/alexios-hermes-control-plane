@@ -9,6 +9,7 @@ capped (bytes, sitemaps, URLs, concurrency) so a large site cannot stall a run.
 
 import asyncio
 import hashlib
+import json
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -58,6 +59,8 @@ async def _get_text(
         return None, "", f"OUTBOUND_REFUSED:{exc.reason}"
     except httpx.HTTPError as exc:
         return None, "", f"{type(exc).__name__}: {str(exc)[:200]}"
+    if result.truncated:
+        return None, "", "BODY_TRUNCATED"
     return result.status, result.text(), None
 
 
@@ -216,7 +219,9 @@ async def collect_technical_evidence(sites: list[dict[str, str]]) -> dict[str, A
             f"{payload['robots']['status'] or 'ERR'}, {payload['sitemap_urls_seen']} sitemap "
             f"URLs; issues: {issues_text}."
         )
-        digest_seed = repr(sorted((p["url"], p.get("status"), tuple(p["issues"])) for p in probes))
+        digest_seed = json.dumps(
+            {"base": base, "payload": payload}, sort_keys=True, separators=(",", ":"), default=str
+        )
         record = Evidence(
             evidence_id=_evidence_id(site_id, digest_seed),
             source="live_http_probe",

@@ -100,3 +100,21 @@ async def test_unreachable_site_is_a_collection_error_not_evidence(
     await client.aclose()
     assert result["evidence"] == []
     assert any("UNREACHABLE" in error for error in result["errors"])
+
+async def test_sitemap_change_alters_evidence_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    extra_sitemap = False
+
+    def changing(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            text = "User-agent: *\nSitemap: " + BASE + "/sitemap_index.xml\n"
+            if extra_sitemap:
+                text += "Sitemap: " + BASE + "/missing.xml\n"
+            return httpx.Response(200, text=text)
+        return handler(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(changing)) as client:
+        monkeypatch.setattr(technical_evidence, "shared_client", lambda *a, **k: client)
+        first = await technical_evidence.collect_technical_evidence([{"site": "example.com"}])
+        extra_sitemap = True
+        second = await technical_evidence.collect_technical_evidence([{"site": "example.com"}])
+    assert first["evidence"][0]["evidence_id"] != second["evidence"][0]["evidence_id"]

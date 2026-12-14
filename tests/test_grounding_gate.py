@@ -212,3 +212,21 @@ def test_grounding_fields_are_hidden_from_the_model_output_schema() -> None:
     schema = to_strict_json_schema(JudgeOutput)
     properties = schema["$defs"]["Intervention"]["properties"]
     assert not {"production_eligible", "finding_ids", "grounding"} & set(properties)
+
+def test_grounding_resolves_registered_short_site_id() -> None:
+    sites = [
+        {"site": "gearuptofit.com", "site_id": "gearuptofit"},
+        {"site": "plantastichaven.com", "site_id": "plantastichaven"},
+    ]
+    evidence = [{**CONTEXT["evidence"][0], "site_id": "gearuptofit"}]
+    index = grounding.EvidenceIndex.from_context({"sites": sites, "evidence": evidence})
+    eligible, _ = grounding.eligible_findings(
+        [{"agent": "strategist", "findings": [_finding("f", "GROUNDED")]}], index
+    )
+    result = grounding.ground_interventions([_intervention()], eligible, index, sites)
+    assert result.interventions[0].production_eligible
+    wrong = grounding.ground_interventions(
+        [_intervention(target="https://gearuptofit/best-running-shoes/")], eligible, index, sites
+    )
+    assert wrong.interventions == []
+    assert wrong.rejected[0]["reason"] == "TARGET_SITE_NOT_IN_PORTFOLIO"

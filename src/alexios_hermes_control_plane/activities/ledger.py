@@ -91,7 +91,9 @@ async def ledger_prepare_analysis(
     ledger = await _get_ledger()
     await ledger.set_fingerprint(run_id, fingerprint, material)
     stored = await ledger.store_evidence(run_id, list(context.get("evidence", [])))
-    detection = await _record_opportunities(list(context.get("evidence", [])))
+    detection = await _record_opportunities(
+        list(context.get("evidence", [])), list(context.get("sites", []))
+    )
     match = None
     note = None
     # A production analysis must be grounded in its current evidence; reuse is advisory only.
@@ -141,14 +143,17 @@ async def ledger_prepare_analysis(
     }
 
 
-async def _record_opportunities(evidence: list[dict[str, Any]]) -> dict[str, Any]:
+async def _record_opportunities(
+    evidence: list[dict[str, Any]], sites: list[dict[str, Any]]
+) -> dict[str, Any]:
     """Deterministic RECOVERY/GROWTH/MONETIZATION detection on this run's stored evidence.
 
     Detection never blocks the analysis: a failure is reported in the result and logged.
     """
     try:
-        detected, covered = pathways.detect(evidence)
-        counts: dict[str, Any] = await opportunities.record_detected(detected, covered)
+        detected, covered = pathways.detect(evidence, sites)
+        clearances = pathways.clearance_targets(evidence, sites)
+        counts: dict[str, Any] = await opportunities.record_detected(detected, covered, clearances)
         counts["lifecycle"] = await learning.advance_from_outcomes()
     except Exception as exc:  # noqa: BLE001 - detection is advisory to this run
         activity.logger.warning("opportunity detection failed: %s", type(exc).__name__)
