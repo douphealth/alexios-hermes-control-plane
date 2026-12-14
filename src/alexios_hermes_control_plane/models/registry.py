@@ -52,6 +52,7 @@ class ModelRegistry:
                         api_key=s.openai_api_key,
                         base_url=s.openai_base_url,
                         reasoning_effort=effort,
+                        max_tokens=s.model_output_token_reserve,
                     ),
                     model,
                 )
@@ -61,6 +62,7 @@ class ModelRegistry:
                         api_key=s.openai_api_key,
                         base_url=s.openai_base_url,
                         reasoning_effort=s.premium_review_reasoning,
+                        max_tokens=s.model_output_token_reserve,
                     ),
                     s.premium_review_model,
                 )
@@ -89,6 +91,7 @@ class ModelRegistry:
                     base_url=s.deepseek_base_url,
                     api_key=s.deepseek_api_key,
                     reasoning_effort=s.deepseek_reasoning,
+                    max_tokens=s.model_output_token_reserve,
                 ),
                 s.deepseek_model,
             )
@@ -107,5 +110,6 @@ class ModelRegistry:
         out: dict[str, str] = {}
         for role, target in self._targets.items():
             effort = getattr(target.adapter, "reasoning_effort", None)
-            out[role] = f"{type(target.adapter).__name__}:{target.model}:{effort}"
+            cap = getattr(target.adapter, "max_tokens", None)
+            out[role] = f"{type(target.adapter).__name__}:{target.model}:{effort}:{cap}"
         return out

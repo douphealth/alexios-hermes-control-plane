@@ -25,18 +25,27 @@ _ROLE_ROW_LIMITS = {
     "verifier": 12,
 }
 _ROLE_EVIDENCE_KINDS = {
-    "diagnostician": {"search_performance_summary", "top_pages", "technical_health"},
+    "diagnostician": {
+        "search_performance_summary",
+        "top_pages",
+        "technical_health",
+        "ai_crawler_access",
+    },
     "strategist": {
         "search_performance_summary",
         "top_pages",
         "top_queries",
         "technical_health",
+        "ai_referrals",
+        "ai_crawler_access",
     },
     "verifier": {
         "search_performance_summary",
         "top_pages",
         "top_queries",
         "technical_health",
+        "ai_referrals",
+        "ai_crawler_access",
     },
 }
 

@@ -9,8 +9,10 @@ conditional-write support and every write-path check).
 
 import json
 from typing import Any
+from uuid import uuid4
 
 from alexios_hermes_control_plane.db import pool
+from alexios_hermes_control_plane.services.missions import queue
 
 TRANSITIONS: dict[str, frozenset[str]] = {
     "DISCOVERED": frozenset({"EVIDENCE_VERIFIED", "REJECTED", "SUPERSEDED"}),
@@ -28,6 +30,7 @@ OPEN = ("DISCOVERED", "EVIDENCE_VERIFIED", "PRIORITIZED", "AUTHORIZED", "EXECUTI
 HUMAN_DECISIONS = frozenset({"AUTHORIZED", "REJECTED"})
 # Detector-driven states a refresh may supersede when the condition is no longer observed.
 SUPERSEDABLE = ("DISCOVERED", "EVIDENCE_VERIFIED", "PRIORITIZED")
+_DETECTOR_LOCK = 7_342_002
 
 
 class InvalidTransition(Exception):
@@ -90,6 +93,14 @@ async def transition(
             actor,
             note,
         )
+        if to_state == "AUTHORIZED":
+            await queue(connection, _row(record))
+        elif to_state == "REJECTED":
+            await connection.execute(
+                "UPDATE mission_orders SET state='CANCELLED' WHERE opportunity_id=$1 "
+                "AND state IN ('READY_FOR_HANDOFF', 'OWNERSHIP_REVIEW')",
+                opportunity_id,
+            )
     return _row(record)
 
 
@@ -119,6 +130,13 @@ async def listing(
     return [_row(row) for row in rows]
 
 
+async def get(opportunity_id: str) -> dict[str, Any] | None:
+    record = await (await pool()).fetchrow(
+        f"SELECT {_COLUMNS} FROM opportunities WHERE opportunity_id=$1", opportunity_id
+    )
+    return _row(record) if record is not None else None
+
+
 async def history(opportunity_id: str) -> list[dict[str, Any]]:
     connection_pool = await pool()
     rows = await connection_pool.fetch(
@@ -130,24 +148,40 @@ async def history(opportunity_id: str) -> list[dict[str, Any]]:
 
 
 async def record_detected(
-    detected: list[dict[str, Any]], covered: set[tuple[str, str]]
+    detected: list[dict[str, Any]],
+    covered: set[tuple[str, str]],
+    clearances: set[tuple[str, str, str]] | None = None,
 ) -> dict[str, int]:
     """Insert new detections, refresh known ones, supersede open ones no longer observed.
 
-    `covered` holds (site_id, code) pairs whose detector ran on present evidence this time: only
-    those may be superseded (missing evidence never resolves an opportunity). A new detection
-    whose evidence ids exist is EVIDENCE_VERIFIED and then PRIORITIZED in the same transaction.
+    Detector coverage is not clearance. An incident may be superseded only when the exact
+    (site, code, target) was positively verified clear in this run. A new detection whose
+    evidence ids exist is EVIDENCE_VERIFIED and then PRIORITIZED in the same transaction.
     """
     connection_pool = await pool()
     created = refreshed = superseded = 0
     seen: set[str] = set()
     async with connection_pool.acquire() as connection, connection.transaction():
-        for item in detected:
-            seen.add(item["opportunity_id"])
-            state = await connection.fetchval(
-                "SELECT state FROM opportunities WHERE opportunity_id=$1 FOR UPDATE",
-                item["opportunity_id"],
+        # Serialize overlapping refreshes. The owner decision path also locks each row.
+        await connection.execute("SELECT pg_advisory_xact_lock($1)", _DETECTOR_LOCK)
+        for raw in detected:
+            item = dict(raw)
+            previous_row = await connection.fetchrow(
+                "SELECT opportunity_id, state FROM opportunities "
+                "WHERE site_id=$1 AND code=$2 AND target=$3 "
+                "ORDER BY first_seen_at DESC, opportunity_id DESC LIMIT 1 FOR UPDATE",
+                item["site_id"],
+                item["code"],
+                item["target"],
             )
+            state = previous_row["state"] if previous_row is not None else None
+            if state == "SUPERSEDED":
+                # A verified clearance followed by recurrence is a new incident. Keep history.
+                item["opportunity_id"] = f"{item['opportunity_id']}_{uuid4().hex}"
+                state = None
+            elif previous_row is not None:
+                item["opportunity_id"] = previous_row["opportunity_id"]
+            seen.add(item["opportunity_id"])
             values = (
                 item["opportunity_id"],
                 item["pathway"],
@@ -212,7 +246,7 @@ async def record_detected(
                     )
                     previous = step
                 created += 1
-            else:
+            elif state in SUPERSEDABLE:
                 await connection.execute(
                     """
                     UPDATE opportunities SET title=$6, reason_codes=$7::jsonb,
@@ -224,20 +258,59 @@ async def record_detected(
                     """,
                     *values,
                 )
+                if state == "DISCOVERED" and item["evidence_ids"]:
+                    verified = await connection.fetchval(
+                        "SELECT count(*) = jsonb_array_length($1::jsonb) FROM evidence_items "
+                        "WHERE evidence_id IN (SELECT jsonb_array_elements_text($1::jsonb))",
+                        json.dumps(item["evidence_ids"]),
+                    )
+                    if verified:
+                        for before, after in (
+                            ("DISCOVERED", "EVIDENCE_VERIFIED"),
+                            ("EVIDENCE_VERIFIED", "PRIORITIZED"),
+                        ):
+                            await connection.execute(
+                                "UPDATE opportunities SET state=$2, updated_at=now() "
+                                "WHERE opportunity_id=$1",
+                                item["opportunity_id"],
+                                after,
+                            )
+                            await connection.execute(
+                                "INSERT INTO opportunity_events(opportunity_id, from_state, "
+                                "to_state, actor, note) VALUES($1,$2,$3,'detector',$4)",
+                                item["opportunity_id"],
+                                before,
+                                after,
+                                "evidence now present in the evidence store",
+                            )
+                refreshed += 1
+            else:
+                # Never rewrite the evidence or priority an owner authorized or a result used.
+                await connection.execute(
+                    "UPDATE opportunities SET last_seen_at=now() WHERE opportunity_id=$1",
+                    item["opportunity_id"],
+                )
                 refreshed += 1
         rows = await connection.fetch(
-            "SELECT opportunity_id, site_id, code, state FROM opportunities "
-            "WHERE state = ANY($1::text[])",
+            "SELECT opportunity_id, site_id, code, target, state FROM opportunities "
+            "WHERE state = ANY($1::text[]) ORDER BY opportunity_id FOR UPDATE",
             list(SUPERSEDABLE),
         )
         for row in rows:
-            if row["opportunity_id"] in seen or (row["site_id"], row["code"]) not in covered:
+            if (
+                row["opportunity_id"] in seen
+                or (row["site_id"], row["code"]) not in covered
+                or (row["site_id"], row["code"], row["target"]) not in (clearances or set())
+            ):
                 continue
-            await connection.execute(
+            changed = await connection.fetchval(
                 "UPDATE opportunities SET state='SUPERSEDED', updated_at=now() "
-                "WHERE opportunity_id=$1",
+                "WHERE opportunity_id=$1 AND state=$2 RETURNING opportunity_id",
                 row["opportunity_id"],
+                row["state"],
             )
+            if changed is None:
+                continue
             await connection.execute(
                 "INSERT INTO opportunity_events(opportunity_id, from_state, to_state, actor, "
                 "note) VALUES($1,$2,'SUPERSEDED','detector','condition no longer observed')",

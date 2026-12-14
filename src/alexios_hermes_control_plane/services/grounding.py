@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from alexios_hermes_control_plane.schemas.common import Intervention
-from alexios_hermes_control_plane.services.identity import canonical_url, site_key
+from alexios_hermes_control_plane.services.identity import canonical_url, site_aliases, site_key
 
 ELIGIBLE_VERDICTS = ("GROUNDED", "PARTIAL")
 PARTIAL_CONFIDENCE_FACTOR = 0.5
@@ -180,8 +180,8 @@ def ground_interventions(
     index: EvidenceIndex,
     sites: list[dict[str, Any]],
 ) -> GroundingResult:
-    known_sites = {site_key(str(s.get("site") or s.get("site_id") or "")) for s in sites}
-    known_sites.discard("")
+    aliases = site_aliases(sites)
+    known_sites = set(aliases)
     findings = [f for payload in eligible for f in payload.get("findings", [])]
     accepted: list[Intervention] = []
     rejected: list[dict[str, Any]] = []
@@ -202,10 +202,12 @@ def ground_interventions(
         except ValueError:
             reject(item, "INVALID_TARGET")
             continue
-        if known_sites and target_site not in known_sites:
+        # A URL must name an actual registered domain, not merely a short site alias.
+        resolved_site = aliases.get(target_site, target_site if not aliases else "")
+        if not resolved_site or (canonical is not None and target_site != resolved_site):
             reject(item, "TARGET_SITE_NOT_IN_PORTFOLIO")
             continue
-        if any(index.site(eid) != target_site for eid in known):
+        if any(aliases.get(index.site(eid), index.site(eid)) != resolved_site for eid in known):
             reject(item, "EVIDENCE_FROM_ANOTHER_SITE")
             continue
         if canonical is not None and not any(index.mentions(eid, canonical) for eid in known):

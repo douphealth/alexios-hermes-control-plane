@@ -372,6 +372,7 @@
     renderVerified(s);
     renderHealth(s);
     renderSites(s);
+    renderVisibility(s);
     renderOpportunities();
     renderExecution(s);
     renderResults(s);
@@ -629,6 +630,16 @@
     fill('health', list(s.integration_health, healthItem, 'No probe yet: integration health is unknown.'));
   }
 
+  function renderVisibility(s) {
+    fill('ai-visibility', list(s.ai_visibility || [], (item) => {
+      const p = item.payload || {};
+      const summary = item.kind === 'ai_referrals'
+        ? `${metric(p.sessions_observed)} reported AI referral sessions (${p.period_start} to ${p.period_end}); not citations.`
+        : `Search-token blocks: ${Object.keys(p.search_blocks || {}).join(', ') || 'none reported'}. Training/grounding policy: ${Object.keys(p.policy_blocks || {}).join(', ') || 'none reported'}.`;
+      return [h('strong', null, item.site_id), ' ', badge(p.stale || !p.coverage_complete ? 'PARTIAL / STALE' : 'REPORTED', p.stale || !p.coverage_complete ? 'warn' : 'neutral'), h('br'), summary, h('br'), h('span', { class: 'muted' }, p.measure || '')];
+    }, 'AI referral and crawler exports have not been collected yet.'));
+  }
+
   // ---- Websites --------------------------------------------------------------------------
 
   function siteRows(s) {
@@ -784,6 +795,8 @@
       observed.length ? dl(observed.map(([k, v]) => [k, plainValue(v)])) : muted('None recorded.'),
       h('h4', null, 'Acceptance criteria'),
       list(o.acceptance_criteria, (c) => plainValue(c), 'None recorded.'),
+      h('h4', null, 'Work order'),
+      o.work_order ? dl([['Proposed owner', o.work_order.proposed_owner], ['State', o.work_order.state]]) : muted('No work order recorded.'),
       h('h4', null, 'History'),
       o.history && o.history.length
         ? h('ol', { class: 'history' }, o.history.map((e) => h('li', null,

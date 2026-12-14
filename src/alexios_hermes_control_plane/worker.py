@@ -7,6 +7,7 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from alexios_hermes_control_plane.activities.ace_exports import collect_ace_export_evidence
+from alexios_hermes_control_plane.activities.aeo_exports import collect_aeo_export_evidence
 from alexios_hermes_control_plane.activities.agents import run_judge, run_specialist, run_verifier
 from alexios_hermes_control_plane.activities.context import (
     load_context_config,
@@ -84,6 +85,7 @@ async def main() -> None:
             collect_gsc_evidence,
             collect_index_engine_evidence,
             collect_ace_export_evidence,
+            collect_aeo_export_evidence,
             collect_technical_evidence,
             capture_gsc_baselines,
             record_autonomous_mutation,

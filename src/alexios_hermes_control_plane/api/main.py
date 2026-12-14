@@ -40,8 +40,10 @@ from alexios_hermes_control_plane.services import (
     inference,
     integration_health,
     learning,
+    missions,
     opportunities,
     system_status,
+    visibility,
 )
 from alexios_hermes_control_plane.services.capabilities import capabilities
 from alexios_hermes_control_plane.services.ledger import Ledger
@@ -358,11 +360,12 @@ async def console_summary(principal: Principal = RUNS_READ) -> dict[str, Any]:
     recent, control_state, writes = await asyncio.gather(
         ledger.recent_runs(10), controls.snapshot(), controls.list_intents(None, 200)
     )
-    health, spend, open_items, results = await asyncio.gather(
+    health, spend, open_items, results, ai_visibility = await asyncio.gather(
         integration_health.snapshot(),
         inference.spend_today(),
         opportunities.listing(opportunities.OPEN, 200),
         outcome_results(40),
+        visibility.latest(),
     )
     unresolved = set(control_state["unresolved_states"])
     attention = [w for w in writes if w["state"] in unresolved]
@@ -374,6 +377,7 @@ async def console_summary(principal: Principal = RUNS_READ) -> dict[str, Any]:
         "approvals": [o for o in open_items if o["state"] == "PRIORITIZED"],
         "opportunities": open_items,
         "results": results,
+        "ai_visibility": ai_visibility,
         "model_spend": {
             **spend,
             "limit_usd": (
@@ -499,12 +503,14 @@ async def list_opportunities(
 async def get_opportunity(
     opportunity_id: str = Path(min_length=3, max_length=128), principal: Principal = RUNS_READ
 ) -> dict[str, Any]:
-    rows = [
-        o for o in await opportunities.listing(None, 500) if o["opportunity_id"] == opportunity_id
-    ]
-    if not rows:
+    row = await opportunities.get(opportunity_id)
+    if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "opportunity not found")
-    return {**rows[0], "history": await opportunities.history(opportunity_id)}
+    return {
+        **row,
+        "history": await opportunities.history(opportunity_id),
+        "work_order": await missions.get(opportunity_id),
+    }
 
 
 @app.post("/v1/opportunities/{opportunity_id}/decision")

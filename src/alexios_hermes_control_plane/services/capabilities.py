@@ -74,6 +74,13 @@ def capabilities(settings: Settings) -> list[dict[str, Any]]:
             "COORDINATION_ENABLED=false",
         ),
         _entry(
+            "aeo_visibility_exports",
+            "evidence",
+            settings.aeo_exports_enabled,
+            "AEO committed ai_referrals.csv and crawler snapshots (activities/aeo_exports.py)",
+            "AEO_EXPORTS_ENABLED=false",
+        ),
+        _entry(
             "amazon_optimization",
             "coordination",
             coordination,

@@ -78,7 +78,14 @@ def pause_reason(settings: Settings) -> str | None:
 
 def desired_schedules(settings: Settings) -> list[DesiredSchedule]:
     """The schedules configuration asks for (pure: no I/O)."""
-    reason = pause_reason(settings)
+    growth_reason = pause_reason(settings)
+    measurement_reason = growth_reason
+    if settings.autonomous_measurement_enabled is not None:
+        measurement_reason = (
+            None
+            if settings.autonomous_measurement_enabled
+            else "AUTONOMOUS_MEASUREMENT_ENABLED=false"
+        )
     hours = settings.autonomous_growth_interval_hours
     growth_args = {
         "objective": settings.autonomous_growth_objective,
@@ -109,6 +116,7 @@ def desired_schedules(settings: Settings) -> list[DesiredSchedule]:
     ]
     out: list[DesiredSchedule] = []
     for schedule_id, workflow, args, spec, catchup in plans:
+        reason = growth_reason if schedule_id == GROWTH_SCHEDULE_ID else measurement_reason
         digest = _digest(
             {
                 "schedule": schedule_id,

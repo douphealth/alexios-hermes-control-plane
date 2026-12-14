@@ -91,10 +91,13 @@ async def ledger_prepare_analysis(
     ledger = await _get_ledger()
     await ledger.set_fingerprint(run_id, fingerprint, material)
     stored = await ledger.store_evidence(run_id, list(context.get("evidence", [])))
-    detection = await _record_opportunities(list(context.get("evidence", [])))
+    detection = await _record_opportunities(
+        list(context.get("evidence", [])), list(context.get("sites", []))
+    )
     match = None
     note = None
-    if settings.analysis_reuse_max_age_hours > 0:
+    # A production analysis must be grounded in its current evidence; reuse is advisory only.
+    if mode != "PRODUCTION_APPROVED" and settings.analysis_reuse_max_age_hours > 0:
         match = await ledger.reusable_run(
             fingerprint, run_id, settings.analysis_reuse_max_age_hours
         )
@@ -103,12 +106,25 @@ async def ledger_prepare_analysis(
                 f"REUSED_ANALYSIS: model inputs identical to run {match[0]} "
                 f"(fingerprint {fingerprint[:16]}); no model calls."
             )
-    if match is None and settings.analysis_materiality_max_age_hours > 0:
+    if (
+        mode != "PRODUCTION_APPROVED"
+        and match is None
+        and settings.analysis_materiality_max_age_hours > 0
+    ):
         near = await ledger.immaterial_match(
             material, run_id, settings.analysis_materiality_max_age_hours
         )
         if near:
-            match = (near[0], near[1])
+            historical = dict(near[1])
+            historical["interventions"] = [
+                {
+                    **item,
+                    "production_eligible": False,
+                    "grounding": [*item.get("grounding", []), "HISTORICAL_ANALYSIS_REUSE"],
+                }
+                for item in historical.get("interventions", [])
+            ]
+            match = (near[0], historical)
             note = (
                 f"REUSED_ANALYSIS: evidence changed only immaterially since run {near[0]} "
                 "(totals and top-5 pages/queries within 20% or the absolute floors, positions "
@@ -127,14 +143,17 @@ async def ledger_prepare_analysis(
     }
 
 
-async def _record_opportunities(evidence: list[dict[str, Any]]) -> dict[str, Any]:
+async def _record_opportunities(
+    evidence: list[dict[str, Any]], sites: list[dict[str, Any]]
+) -> dict[str, Any]:
     """Deterministic RECOVERY/GROWTH/MONETIZATION detection on this run's stored evidence.
 
     Detection never blocks the analysis: a failure is reported in the result and logged.
     """
     try:
-        detected, covered = pathways.detect(evidence)
-        counts: dict[str, Any] = await opportunities.record_detected(detected, covered)
+        detected, covered = pathways.detect(evidence, sites)
+        clearances = pathways.clearance_targets(evidence, sites)
+        counts: dict[str, Any] = await opportunities.record_detected(detected, covered, clearances)
         counts["lifecycle"] = await learning.advance_from_outcomes()
     except Exception as exc:  # noqa: BLE001 - detection is advisory to this run
         activity.logger.warning("opportunity detection failed: %s", type(exc).__name__)

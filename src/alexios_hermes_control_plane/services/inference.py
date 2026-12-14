@@ -39,7 +39,7 @@ from alexios_hermes_control_plane.services.pricing import Price, parse_pricing
 
 logger = logging.getLogger("ahcp.inference")
 
-FINGERPRINT_VERSION = "inference-v1"
+FINGERPRINT_VERSION = "inference-v2"
 _BUDGET_LOCK = 7_342_001  # pg_advisory_xact_lock key serializing budget reservations
 _CHARGED = ("RESERVED", "SUCCEEDED", "FAILED", "ABANDONED")
 _DAY_START = "date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
@@ -126,6 +126,7 @@ def request_fingerprint(
         "provider": provider_label(target),
         "model": target.model,
         "effort": getattr(target.adapter, "reasoning_effort", None),
+        "max_tokens": getattr(target.adapter, "max_tokens", None),
         "system": system,
         "user": user,
         "schema": response_model.__name__,

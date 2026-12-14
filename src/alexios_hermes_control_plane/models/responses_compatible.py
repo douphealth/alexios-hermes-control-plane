@@ -20,11 +20,13 @@ class ResponsesCompatibleAdapter[T: BaseModel](ModelAdapter[T]):
         api_key: str,
         reasoning_effort: str | None = None,
         timeout: float = 180.0,
+        max_tokens: int = 32000,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.reasoning_effort = reasoning_effort
         self.timeout = timeout
+        self.max_tokens = max_tokens
 
     async def invoke_structured(
         self,
@@ -48,6 +50,7 @@ class ResponsesCompatibleAdapter[T: BaseModel](ModelAdapter[T]):
                 }
             },
             "store": False,
+            "max_output_tokens": self.max_tokens,
         }
         if self.reasoning_effort:
             payload["reasoning"] = {"effort": self.reasoning_effort}
