@@ -49,6 +49,8 @@ key even if it is compromised.
 | `API_TOKENS_JSON` | `[{"name","sha256","scopes"}]`. Store SHA-256 hashes only. Scopes: `runs:read`, `runs:write`, `feedback:write`, `controls:read`, `controls:write`. Unset: every `/v1` route answers 503 |
 | `API_RATE_LIMIT_PER_MINUTE`, `API_TRUSTED_PROXIES` | Per-principal limit; proxies whose `X-Forwarded-For` is trusted |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_ALLOWED_USER_IDS` | Telegram needs all three |
+| `AUTONOMOUS_NOTIFICATION_CHAT_ID` | Chat that receives cycle summaries and the daily digest |
+| `DAILY_DIGEST_ENABLED`, `DAILY_DIGEST_HOUR_UTC`, `CONSOLE_PUBLIC_URL` | Daily Telegram digest (section 4); off by default, sent at 06:00 UTC unless set; console link omitted when the URL is unset |
 | `GSC_SERVICE_ACCOUNT_FILE`, `GSC_FINAL_LAG_DAYS` | Search Console evidence; windows end `lag` days ago (final data only) |
 | `INDEX_ENGINE_URL`, `INDEX_ENGINE_READ_TOKEN` | Index Engine read-only evidence (the GET-only `READ_TOKEN`, never `ENGINE_TOKEN`) |
 | `MODEL_PRICING_JSON`, `MODEL_DAILY_BUDGET_USD` | Cost accounting and a daily cap (the cap requires prices) |
@@ -102,6 +104,43 @@ CSRF header the page sends. Daily check (under a minute): Command Center shows b
 running, pending approvals, top missions, verified results, model spend and integration health.
 `GET /v1/capabilities` reflects configuration only; health is VERIFIED only after a real read-only
 probe (`ahcp-probe-integrations`, also run by the scheduler every 30 minutes).
+
+### Daily digest (Telegram)
+
+One message per UTC day with the same ledger values as the console: blockers (count and top 2),
+what is running, approvals waiting, the top 3 missions, results verified in the last 24 h
+(measured windows with OK status only), model spend today against the budget (USD only when every
+charged call was priced, tokens otherwise) and FAILED/DEGRADED integrations, plus a link to the
+console. A value that cannot be read says "unavailable"; nothing is estimated. It is read-only and
+independent of `AUTONOMOUS_GROWTH_ENABLED` and the kill switch.
+
+To turn it on, set in `.env` (the worker sends it, the scheduler owns its schedule):
+
+```bash
+DAILY_DIGEST_ENABLED=true
+DAILY_DIGEST_HOUR_UTC=6                            # 0-23, default 6
+CONSOLE_PUBLIC_URL=https://<host>/console          # optional; no link when unset
+# Needs TELEGRAM_BOT_TOKEN and AUTONOMOUS_NOTIFICATION_CHAT_ID. A private chat (positive id) must
+# also be listed in TELEGRAM_ALLOWED_USER_IDS; a group chat (negative id) is sent as configured.
+```
+
+```bash
+docker compose --env-file .env run --rm migrate             # 013_digest_log.sql
+docker compose --env-file .env up -d worker scheduler
+docker compose logs scheduler | grep 'digest schedule ensured'   # schedule_id=daily-digest ... paused=false
+docker compose run --rm temporal-admin temporal schedule trigger --schedule-id daily-digest  # send today's now
+docker compose exec -T postgres psql -U postgres hermes_control_plane \
+  -c "SELECT digest_day, chat_id, status, detail FROM digest_log ORDER BY digest_day DESC LIMIT 5"
+```
+
+While it is off, or Telegram has no bot token or no allowlisted chat, the `daily-digest` schedule
+stays paused with the reason in its note (`paused=DAILY_DIGEST_ENABLED=false` in the log) and a
+manual trigger sends nothing. `digest_log` keeps it to at most one digest per UTC day per chat:
+a second trigger the same day is skipped. `SENT` is delivered; a send Telegram refused is
+released and retried (up to 3 attempts); `UNKNOWN` (timeout after the request left) and a stale
+`SENDING` row are never re-sent that day, so a lost digest is possible but a duplicate is not. To
+send again on purpose, delete that day's row first. To turn it off, set
+`DAILY_DIGEST_ENABLED=false` and `up -d scheduler`: the schedule is paused, its history kept.
 
 Learning (`GET /v1/learning`, console "Results & Learning"): execution (did the change land and
 hold?) is reported apart from impact. Impact uses before/after windows of 7/14/28 days with 90%
@@ -172,6 +211,7 @@ timeout. Activities still running at the deadline are cancelled and retried by t
 | `BUDGET_EXHAUSTED` notes | Daily model cap reached; raise `MODEL_DAILY_BUDGET_USD` deliberately or wait for the UTC day |
 | `NO_EVIDENCE` notes | All evidence connectors failed or are unconfigured; see the run's connector errors |
 | `temporal-db-role` exits 1 | `POSTGRES_PASSWORD` does not match the one the volume was created with |
+| No daily digest | `docker compose logs scheduler \| grep 'digest schedule ensured'` shows the pause reason; `digest_log` shows `UNKNOWN`/`SENDING` rows (not re-sent that day); `docker compose logs worker \| grep digest` |
 | Integration FAILED/DEGRADED on the console | `docker compose run --rm scheduler ahcp-probe-integrations`; the error names the HTTP status, never the credential |
 | Credential exposed (in a repo, log or chat) | Revoke it at the provider first (WordPress: Users → Profile → Application Passwords → Revoke), issue a new one, put it in `.env.worker` (never `.env`), `docker compose up -d worker scheduler`, run the probe; then remove the copy from the source and ask the repository owner about a history purge |
 | `temporal` unhealthy | `docker compose logs temporal-schema temporal`; 503 from the healthcheck means PostgreSQL is unreachable |

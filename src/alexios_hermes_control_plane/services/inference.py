@@ -695,7 +695,9 @@ async def invoke[T: BaseModel](
 
 
 async def spend_today() -> dict[str, Any]:
-    """Charged model spend and tokens since UTC midnight (reservations in flight included)."""
+    """Charged model spend and tokens since UTC midnight (reservations in flight included).
+
+    `unpriced_calls` counts charged calls with no price, so `usd` excludes their cost."""
     connection_pool = await db.pool()
     row = await connection_pool.fetchrow(
         f"""
@@ -706,7 +708,9 @@ async def spend_today() -> dict[str, Any]:
                count(*) FILTER (WHERE state = 'SUCCEEDED') AS calls,
                count(*) FILTER (WHERE state IN ('CACHE_HIT', 'SHARED_HIT', 'SKIPPED')) AS avoided,
                count(*) FILTER (WHERE state = 'REFUSED') AS refused,
-               count(*) FILTER (WHERE state = 'FAILED') AS failed
+               count(*) FILTER (WHERE state = 'FAILED') AS failed,
+               count(*) FILTER (WHERE state = ANY($1::text[])
+                                  AND coalesce(cost_usd, reserved_usd) IS NULL) AS unpriced
           FROM inference_attempts
          WHERE created_at >= {_DAY_START}
         """,
@@ -720,6 +724,8 @@ async def spend_today() -> dict[str, Any]:
         "avoided": int(row["avoided"]),
         "refused": int(row["refused"]),
         "failed": int(row["failed"]),
+        # Charged calls without a price: they add tokens but no USD.
+        "unpriced_calls": int(row["unpriced"]),
     }
 
 

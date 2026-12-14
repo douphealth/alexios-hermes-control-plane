@@ -1,4 +1,5 @@
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -45,6 +46,13 @@ class Settings(BaseSettings):
     telegram_webhook_secret: str | None = None
     telegram_allowed_user_ids: str = ""
     autonomous_notification_chat_id: int | None = None
+    # Daily digest (workflows/digest.py): one short Telegram message per UTC day to
+    # AUTONOMOUS_NOTIFICATION_CHAT_ID. Off by default; the schedule stays paused until enabled.
+    daily_digest_enabled: bool = False
+    daily_digest_hour_utc: int = Field(default=6, ge=0, le=23)
+    # Public URL of the operator console (e.g. https://hermes.example.com/console) linked from the
+    # digest; unset = no link.
+    console_public_url: str | None = None
 
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
@@ -181,6 +189,19 @@ class Settings(BaseSettings):
 
         parse_pricing(value)  # fail at startup, not on the first priced call
         return value
+
+    @field_validator("console_public_url")
+    @classmethod
+    def validate_console_public_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        normalized = value.strip()
+        parts = urlsplit(normalized)
+        if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username:
+            raise ValueError("CONSOLE_PUBLIC_URL must be an http(s) URL without credentials")
+        if any(ch.isspace() or ord(ch) < 32 for ch in normalized):
+            raise ValueError("CONSOLE_PUBLIC_URL must not contain whitespace")
+        return normalized
 
     @field_validator("app_env")
     @classmethod

@@ -12,6 +12,7 @@ from alexios_hermes_control_plane.activities.context import (
     load_context_config,
     registry_configured_roles,
 )
+from alexios_hermes_control_plane.activities.digest import send_daily_digest
 from alexios_hermes_control_plane.activities.engine_evidence import collect_engine_evidence
 from alexios_hermes_control_plane.activities.evidence import collect_gsc_evidence
 from alexios_hermes_control_plane.activities.implementation import run_implementer
@@ -58,6 +59,7 @@ from alexios_hermes_control_plane.activities.write_safety import (
 )
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.workflows.autonomous import AutonomousGrowthWorkflow
+from alexios_hermes_control_plane.workflows.digest import DailyDigestWorkflow
 from alexios_hermes_control_plane.workflows.measurement import OutcomeMeasurementWorkflow
 from alexios_hermes_control_plane.workflows.portfolio import PortfolioOptimizationWorkflow
 
@@ -74,6 +76,7 @@ async def main() -> None:
             PortfolioOptimizationWorkflow,
             AutonomousGrowthWorkflow,
             OutcomeMeasurementWorkflow,
+            DailyDigestWorkflow,
         ],
         activities=[
             run_specialist,
@@ -102,6 +105,7 @@ async def main() -> None:
             ledger_recent_feedback,
             ledger_record_feedback,
             notify_telegram,
+            send_daily_digest,
             wordpress_resolve_site,
             wordpress_read_target,
             wordpress_apply_mutation,

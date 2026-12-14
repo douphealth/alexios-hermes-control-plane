@@ -33,6 +33,7 @@ _TABLES = (
     "integration_health",
     "opportunities",
     "opportunity_events",
+    "digest_log",
 )
 
 
