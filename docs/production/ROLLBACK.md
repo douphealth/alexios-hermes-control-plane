@@ -40,7 +40,9 @@ Workflow compatibility:
 Rolling back to a release that predates the Temporal Schedules scheduler also needs the schedules
 removed, or both mechanisms would start cycles:
 `docker compose run --rm temporal-admin temporal schedule delete --schedule-id autonomous-growth`
-and `... autonomous-measurement`.
+and `... autonomous-measurement`. Rolling back to a release without the daily digest: delete
+`daily-digest` the same way (an older worker does not know `DailyDigestWorkflow`); the
+`digest_log` table stays and is unused.
 
 Feature flags that turn a part off without a rollback (`.env`, then `up -d worker scheduler`):
 `ACE_EXPORTS_ENABLED=false` (GA4/Bing export evidence and its detectors), `INDEX_ENGINE_URL=` (empty),
@@ -98,7 +100,7 @@ skip straight to "Switch back". Otherwise drain it first:
 ```bash
 # .env: AUTONOMOUS_GROWTH_ENABLED=false
 docker compose stop scheduler
-for s in autonomous-growth autonomous-measurement; do
+for s in autonomous-growth autonomous-measurement daily-digest; do
   docker compose run --rm temporal-admin temporal schedule toggle --pause --schedule-id "$s" \
     --reason rollback
 done
