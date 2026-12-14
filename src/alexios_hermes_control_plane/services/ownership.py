@@ -52,8 +52,12 @@ class Ownership:
 
     def owner_of(self, scope: str) -> str | None:
         """The engine that owns a scope; None when no engine (or more than one) claims it."""
-        owners = [e.name for e in self.engines.values() if scope in e.owns]
+        owners = self.claimants(scope)
         return owners[0] if len(owners) == 1 else None
+
+    def claimants(self, scope: str) -> tuple[str, ...]:
+        """Every engine whose `owns` lists the scope (one in a well-formed contract)."""
+        return tuple(e.name for e in self.engines.values() if scope in e.owns)
 
     def repo_of(self, engine: str) -> str | None:
         entry = self.engines.get(engine)
@@ -180,3 +184,40 @@ def parse_ownership(text: str) -> Ownership:
     )
     updated = scalars.get("updated") or None
     return Ownership(int(raw_version), updated, engines, writes, conflicts)
+
+
+def ownership_from_payload(payload: object) -> Ownership | None:
+    """The matrix back from an `engine_ownership` evidence payload (activities/engine_evidence.py
+    ownership_payload), or None when the payload is not one or names an unknown version."""
+    if not isinstance(payload, dict):
+        return None
+    version = payload.get("version")
+    engines = payload.get("engines")
+    writes = payload.get("writes")
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version not in KNOWN_VERSIONS
+        or not isinstance(engines, dict)
+        or not isinstance(writes, dict)
+    ):
+        return None
+    found: dict[str, Engine] = {}
+    for name, entry in engines.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("owns"), list):
+            return None
+        owns = tuple(str(scope) for scope in entry["owns"] if isinstance(scope, str))
+        repo = entry.get("repo")
+        found[str(name)] = Engine(str(name), repo if isinstance(repo, str) and repo else None, owns)
+    kinds = {str(k): str(v) for k, v in writes.items() if isinstance(v, str)}
+    if not found or not kinds:
+        return None
+    conflicts = payload.get("conflicts")
+    updated = payload.get("updated")
+    return Ownership(
+        version,
+        updated if isinstance(updated, str) and updated else None,
+        found,
+        kinds,
+        frozenset(str(c) for c in conflicts) if isinstance(conflicts, list) else frozenset(),
+    )

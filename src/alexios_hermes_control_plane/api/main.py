@@ -366,12 +366,17 @@ async def console_summary(principal: Principal = RUNS_READ) -> dict[str, Any]:
     )
     unresolved = set(control_state["unresolved_states"])
     attention = [w for w in writes if w["state"] in unresolved]
-    missions = [o for o in open_items if o["state"] in ("PRIORITIZED", "AUTHORIZED", "EXECUTING")]
+    # A holdout is never offered for authorization nor worked on (services/opportunities.py).
+    missions = [
+        o
+        for o in open_items
+        if o["state"] in ("PRIORITIZED", "AUTHORIZED", "EXECUTING") and not o["holdout"]
+    ]
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "blockers": _blockers(settings, control_state, attention, health, spend),
         "top_missions": missions[:3],
-        "approvals": [o for o in open_items if o["state"] == "PRIORITIZED"],
+        "approvals": [o for o in open_items if o["state"] == "PRIORITIZED" and not o["holdout"]],
         "opportunities": open_items,
         "results": results,
         "model_spend": {
@@ -489,6 +494,10 @@ async def list_opportunities(
     limit: int = Query(default=100, ge=1, le=500),
     principal: Principal = RUNS_READ,
 ) -> dict[str, Any]:
+    """Opportunities by priority. Each carries its ownership `scope`, the `owner_engine` of that
+    scope (null when unknown or unowned), how it was handed over (`dispatch_state`,
+    `dispatch_ref`, `completed_ref`; services/dispatch.py) and whether it is a measurement
+    `holdout` (never authorized)."""
     states = tuple(s for s in state.split(",") if s) if state else None
     if states and not set(states) <= set(opportunities.TRANSITIONS):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown state")
@@ -514,7 +523,9 @@ async def decide_opportunity(
     principal: Principal = CONTROLS_WRITE,
 ) -> dict[str, Any]:
     """A person's decision on a prioritized opportunity. AUTHORIZED approves the mission for
-    planning; it never authorizes a production write by itself."""
+    planning; it never authorizes a production write by itself. When another engine owns the
+    work, Hermes hands it to that engine at its next analysis run and writes nothing itself.
+    AUTHORIZED is refused (409) for a measurement holdout."""
     try:
         return await opportunities.decide(
             opportunity_id, payload.decision, principal.name, payload.note
