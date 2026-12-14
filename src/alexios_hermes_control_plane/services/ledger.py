@@ -4,6 +4,8 @@ from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 
+from alexios_hermes_control_plane.services.site_analysis import carried_sites
+
 
 class Ledger:
     def __init__(self, database_url: str, pool: asyncpg.Pool | None = None) -> None:
@@ -147,13 +149,66 @@ class Ledger:
         for row in rows:
             result = row["result_json"]
             result = result if isinstance(result, dict) else json.loads(result)
-            if not _reusable(result):
+            # A run that carried sites forward compared those sites with their own originals, not
+            # with this run's evidence: reusing it whole would let drift creep past the threshold.
+            if not _reusable(result) or carried_sites(result):
                 continue
             stored = row["material_signature"]
             stored = stored if isinstance(stored, dict) else json.loads(stored)
             if not material_changes(stored, material):
                 return str(row["run_id"]), result, []
         return None
+
+    async def site_analysis_history(
+        self, shared_hash: str, exclude_run_id: str, max_age_hours: int, limit: int = 24
+    ) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+        """Clean original analyses (newest first) under the same shared context, for per-site
+        materiality: (run_id, result, material signature)."""
+        await self.connect()
+        assert self._pool is not None
+        rows = await self._pool.fetch(
+            """
+            SELECT run_id, result_json, material_signature
+            FROM runs
+            WHERE material_signature->>'shared_hash' = $1
+              AND run_id <> $2
+              AND status IN ('DONE', 'NEEDS_VERIFICATION_OR_DATA')
+              AND result_json IS NOT NULL
+              AND completed_at > now() - make_interval(hours => $3)
+            ORDER BY completed_at DESC
+            LIMIT $4
+            """,
+            shared_hash,
+            exclude_run_id,
+            max_age_hours,
+            limit,
+        )
+        out: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for row in rows:
+            result = row["result_json"]
+            result = result if isinstance(result, dict) else json.loads(result)
+            if not _reusable(result):
+                continue
+            stored = row["material_signature"]
+            stored = stored if isinstance(stored, dict) else json.loads(stored)
+            out.append((str(row["run_id"]), result, stored))
+        return out
+
+    async def evidence_sites(self, run_ids: list[str]) -> dict[str, str]:
+        """evidence_id -> site_id for the evidence the given runs saw (site-less items left out)."""
+        if not run_ids:
+            return {}
+        await self.connect()
+        assert self._pool is not None
+        rows = await self._pool.fetch(
+            """
+            SELECT DISTINCT e.evidence_id, e.site_id
+            FROM run_evidence r JOIN evidence_items e ON e.evidence_id = r.evidence_id
+            WHERE r.run_id = ANY($1::text[]) AND e.site_id IS NOT NULL
+            """,
+            run_ids,
+        )
+        return {str(row["evidence_id"]): str(row["site_id"]) for row in rows}
 
     async def store_evidence(self, run_id: str, items: list[dict[str, Any]]) -> int:
         """Persist the run's evidence (deduplicated by content-addressed id) and link it."""

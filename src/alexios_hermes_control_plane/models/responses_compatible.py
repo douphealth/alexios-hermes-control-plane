@@ -70,6 +70,8 @@ class ResponsesCompatibleAdapter[T: BaseModel](ModelAdapter[T]):
             input_tokens=_int_or_none(usage.get("input_tokens")),
             output_tokens=_int_or_none(usage.get("output_tokens")),
             total_tokens=_int_or_none(usage.get("total_tokens")),
+            cached_input_tokens=_detail(usage, "input_tokens_details", "cached_tokens"),
+            cache_write_tokens=_detail(usage, "input_tokens_details", "cache_write_tokens"),
         )
 
 
@@ -92,4 +94,9 @@ def _extract_output_text(data: dict[str, Any]) -> str:
 
 
 def _int_or_none(value: object) -> int | None:
-    return value if isinstance(value, int) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _detail(usage: dict[str, Any], group: str, name: str) -> int | None:
+    details = usage.get(group)
+    return _int_or_none(details.get(name)) if isinstance(details, dict) else None

@@ -103,6 +103,8 @@ class OpenAICompatibleAdapter[T: BaseModel](ModelAdapter[T]):
             input_tokens=_int_or_none(usage.get("prompt_tokens")),
             output_tokens=_int_or_none(usage.get("completion_tokens")),
             total_tokens=_int_or_none(usage.get("total_tokens")),
+            cached_input_tokens=_int_or_none(usage.get("cached_tokens")),
+            cache_write_tokens=_int_or_none(usage.get("cache_write_tokens")),
         )
 
     async def _post(
@@ -119,7 +121,13 @@ class OpenAICompatibleAdapter[T: BaseModel](ModelAdapter[T]):
         if not isinstance(data, dict):
             raise ValueError("Provider returned a non-object response")
         raw_usage = data.get("usage")
-        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        # CompletionUsage.prompt_tokens_details.{cached_tokens, cache_write_tokens} (openai SDK).
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            for key in ("cached_tokens", "cache_write_tokens"):
+                if _int_or_none(details.get(key)) is not None:
+                    usage[key] = details[key]
         return data, response.headers.get("x-request-id"), usage
 
 
@@ -209,7 +217,13 @@ def _parse_structured_message[T: BaseModel](message: dict[str, Any], response_mo
 
 def _sum_usage(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
     totals: dict[str, Any] = {}
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+    for key in (
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+    ):
         left = first.get(key)
         right = second.get(key)
         if isinstance(left, int) or isinstance(right, int):
@@ -220,4 +234,4 @@ def _sum_usage(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
 
 
 def _int_or_none(value: object) -> int | None:
-    return value if isinstance(value, int) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None

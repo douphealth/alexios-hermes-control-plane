@@ -7,10 +7,17 @@ from alexios_hermes_control_plane import db
 from alexios_hermes_control_plane.config import Settings, get_settings
 from alexios_hermes_control_plane.models.registry import ModelRegistry
 from alexios_hermes_control_plane.prompts import PROMPT_VERSION
-from alexios_hermes_control_plane.services import inference, learning, opportunities, pathways
+from alexios_hermes_control_plane.services import (
+    inference,
+    learning,
+    opportunities,
+    pathways,
+    site_analysis,
+)
 from alexios_hermes_control_plane.services.fingerprint import analysis_fingerprint
+from alexios_hermes_control_plane.services.identity import site_key
 from alexios_hermes_control_plane.services.ledger import Ledger
-from alexios_hermes_control_plane.services.materiality import signature
+from alexios_hermes_control_plane.services.materiality import item_site, signature
 from alexios_hermes_control_plane.services.pricing import cost_usd, parse_pricing
 
 
@@ -26,13 +33,22 @@ async def ledger_create_run(run_id: str, objective: str, mode: str) -> None:
 
 @activity.defn
 async def ledger_record_agent_result(run_id: str, result: dict[str, Any]) -> None:
-    pricing = parse_pricing(get_settings().model_pricing_json)
-    cost = cost_usd(
-        str(result.get("model", "")),
-        result.get("input_tokens"),
-        result.get("output_tokens"),
-        pricing,
+    """Record an agent result with its cost: the gateway's settled price for its provider request
+    (cached input priced as configured), else its tokens at the full input price."""
+    request_id = result.get("provider_request_id")
+    found, cost = (
+        await inference.settled_cost(request_id)
+        if isinstance(request_id, str) and request_id
+        else (False, None)
     )
+    if not found:
+        pricing = parse_pricing(get_settings().model_pricing_json)
+        cost = cost_usd(
+            str(result.get("model", "")),
+            result.get("input_tokens"),
+            result.get("output_tokens"),
+            pricing,
+        )
     if cost is not None:
         result = {**result, "cost_usd": str(cost)}
     await (await _get_ledger()).record_agent_result(run_id, result)
@@ -124,6 +140,98 @@ async def ledger_prepare_analysis(
         "reuse_note": note,
         "budget": budget,
         "opportunities": detection,
+    }
+
+
+@activity.defn
+async def ledger_plan_site_analysis(
+    run_id: str, objective: str, mode: str, context: dict[str, Any]
+) -> dict[str, Any]:
+    """Per-site incremental analysis plan (services/site_analysis.py), after ledger_prepare_analysis
+    found nothing to reuse whole. Returns one of:
+
+    - mode REUSE: no site changed materially since its own latest original analysis; `result` is
+      the newest clean original analysis (`reused_from_run_id`), reused whole;
+    - mode PARTIAL: `fresh_sites` are re-analysed; `carried_results` hold the other sites'
+      carried findings (AgentResult payloads) and `carried_sites` their provenance and counts;
+    - mode FULL: every site changed, per-site analysis is off, or there is nothing to compare.
+    """
+    settings = get_settings()
+    hours = settings.analysis_materiality_max_age_hours
+    if not settings.analysis_per_site_enabled or hours <= 0:
+        return {"mode": site_analysis.FULL, "note": "per-site analysis disabled"}
+    material = signature(
+        objective=objective,
+        mode=mode,
+        context=context,
+        prompt_version=PROMPT_VERSION,
+        routing=ModelRegistry.shared(settings).routing(),
+    )
+    ledger = await _get_ledger()
+    priors = [
+        site_analysis.PriorAnalysis(run_id=prior_id, signature=stored, result=result)
+        for prior_id, result, stored in await ledger.site_analysis_history(
+            material["shared_hash"], run_id, hours
+        )
+    ]
+    plan = site_analysis.plan(material, priors)
+    reasons = {site: why[:3] for site, why in sorted(plan.changed.items())}
+    if plan.mode == site_analysis.FULL:
+        return {"mode": plan.mode, "reasons": reasons}
+    if plan.mode == site_analysis.REUSE:
+        latest = priors[0]
+        origins = ", ".join(f"{site} <- {run}" for site, run in sorted(plan.origins.items()))
+        return {
+            "mode": plan.mode,
+            "reused_from_run_id": latest.run_id,
+            "result": latest.result,
+            "origins": plan.origins,
+            "note": (
+                f"REUSED_ANALYSIS: no site's evidence changed materially since its own latest "
+                f"original analysis ({origins}); reusing run {latest.run_id}; no model calls."
+            )[:1900],
+        }
+    raw = context.get("evidence", [])
+    current = [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+    by_origin: dict[str, set[str]] = {}
+    for site, origin in plan.origins.items():
+        by_origin.setdefault(origin, set()).add(site)
+    stored = await ledger.evidence_sites(sorted(by_origin))
+    evidence_sites = {eid: site_key(site) for eid, site in stored.items() if site}
+    evidence_sites.update({str(i.get("evidence_id")): item_site(i) for i in current})
+    current_ids = {str(item.get("evidence_id")) for item in current if item.get("evidence_id")}
+    results = {prior.run_id: prior.result for prior in priors}
+    carried_results: list[dict[str, Any]] = []
+    carried_sites: list[dict[str, Any]] = []
+    for origin, group in sorted(by_origin.items()):
+        carry = site_analysis.carry_findings(
+            origin, results[origin], group, current_ids, evidence_sites
+        )
+        carried_results.extend(carry.results)
+        carried_sites.extend(
+            {
+                "site_id": site,
+                "reused_from_run_id": origin,
+                "findings_carried": carry.carried[site],
+                "findings_dropped": carry.dropped[site],
+            }
+            for site in sorted(group)
+        )
+    kept = sum(item["findings_carried"] for item in carried_sites)
+    dropped = sum(item["findings_dropped"] for item in carried_sites)
+    fresh = sorted(plan.changed)
+    return {
+        "mode": plan.mode,
+        "fresh_sites": fresh,
+        "reasons": reasons,
+        "carried_sites": carried_sites,
+        "carried_results": carried_results,
+        "note": (
+            f"PER_SITE_ANALYSIS: re-analysed {len(fresh)} of {len(plan.sites)} sites whose "
+            f"evidence changed materially ({', '.join(fresh)}); carried {kept} finding(s) of "
+            f"{len(carried_sites)} unchanged site(s) forward from their latest original analysis; "
+            f"dropped {dropped} whose cited evidence is no longer current or spans another site."
+        )[:1900],
     }
 
 

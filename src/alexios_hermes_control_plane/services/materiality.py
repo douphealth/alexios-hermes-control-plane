@@ -30,12 +30,19 @@ when nothing meaningful moved. Two pieces decide reuse instead:
      changes are always material.
 Thresholds compare raw values, so there are no band edges to flap on. Anything not understood is
 material (the safe direction: a fresh analysis).
+
+Per site (site_material_changes): the same comparison restricted to one site's evidence, against
+that site's own latest original analysis. shared_hash covers everything except the per-site
+evidence (portfolio-level evidence without a site included, exactly), so a change to anything the
+specialists see for every site makes every site material.
 """
 
 import hashlib
 import json
 import re
 from typing import Any
+
+from alexios_hermes_control_plane.services.identity import site_key
 
 MATERIALITY_VERSION = "materiality-v3"
 TOP_N = 5
@@ -170,7 +177,31 @@ def signature(
         "evidence_note": re.sub(r"\d+", "#", str(context.get("evidence_note", ""))),
         "evidence_keys": sorted(evidence),
     }
-    return {"version": MATERIALITY_VERSION, "context_hash": _digest(shape), "evidence": evidence}
+    shared = {k: v for k, v in shape.items() if k != "evidence_keys"}
+    shared["portfolio_evidence"] = {k: v for k, v in evidence.items() if not key_site(k)}
+    return {
+        "version": MATERIALITY_VERSION,
+        "context_hash": _digest(shape),
+        "shared_hash": _digest(shared),
+        "evidence": evidence,
+    }
+
+
+def key_site(key: str) -> str:
+    """The site of a signature evidence key (`site_id|kind`), normalized; "" for portfolio-level."""
+    raw = key.split("|", 1)[0]
+    return site_key(raw) if raw else ""
+
+
+def item_site(item: dict[str, Any]) -> str:
+    """The site an evidence item belongs to, normalized like key_site; "" for portfolio-level."""
+    raw = str(item.get("site_id") or "")
+    return site_key(raw) if raw else ""
+
+
+def sites_of(material: dict[str, Any]) -> list[str]:
+    """The sites with evidence in a signature."""
+    return sorted({key_site(k) for k in material.get("evidence") or {}} - {""})
 
 
 def _moved(old: float | None, new: float | None, floor: float) -> bool:
@@ -206,8 +237,30 @@ def material_changes(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
         return ["signature version differs"]
     if old.get("context_hash") != new.get("context_hash"):
         return ["context differs (inputs other than evidence values, or evidence coverage)"]
+    return _evidence_changes(old.get("evidence") or {}, new.get("evidence") or {})
+
+
+def site_material_changes(old: dict[str, Any], new: dict[str, Any], site: str) -> list[str]:
+    """Reasons `site`'s evidence in `new` is material relative to `old` (that site's latest
+    original analysis); empty means immaterial. Anything outside the site's own evidence must be
+    identical (shared_hash), and the site's evidence kinds must be the same."""
+    if old.get("version") != MATERIALITY_VERSION or new.get("version") != MATERIALITY_VERSION:
+        return ["signature version differs"]
+    if not old.get("shared_hash") or old.get("shared_hash") != new.get("shared_hash"):
+        return ["portfolio context differs (inputs other than this site's evidence)"]
+
+    def own(material: dict[str, Any]) -> dict[str, Any]:
+        evidence = material.get("evidence") or {}
+        return {k: v for k, v in evidence.items() if key_site(k) == site}
+
+    old_ev, new_ev = own(old), own(new)
+    if not old_ev or not new_ev:
+        return [f"{site}: no evidence in one of the analyses"]
+    return _evidence_changes(old_ev, new_ev)
+
+
+def _evidence_changes(old_ev: dict[str, Any], new_ev: dict[str, Any]) -> list[str]:
     reasons: list[str] = []
-    old_ev, new_ev = old.get("evidence") or {}, new.get("evidence") or {}
     for key in sorted(set(old_ev) | set(new_ev)):
         before, after = old_ev.get(key), new_ev.get(key)
         if not isinstance(before, dict) or not isinstance(after, dict):

@@ -26,6 +26,7 @@ with workflow.unsafe.imports_passed_through():
     from alexios_hermes_control_plane.activities.ledger import (
         ledger_complete_run,
         ledger_create_run,
+        ledger_plan_site_analysis,
         ledger_prepare_analysis,
         ledger_recent_feedback,
         ledger_recent_runs,
@@ -50,7 +51,9 @@ with workflow.unsafe.imports_passed_through():
         PortfolioRunRequest,
         PortfolioRunResult,
         PortfolioWorkflowInput,
+        SiteAnalysis,
     )
+    from alexios_hermes_control_plane.services.site_analysis import PARTIAL, REUSE, scoped_context
 
 
 # Replay marker: runs started before this patch keep calling every model unconditionally.
@@ -61,6 +64,8 @@ _INDEX_ENGINE_EVIDENCE = "index-engine-evidence-v1"
 _ACE_EXPORTS_EVIDENCE = "ace-exports-evidence-v1"
 # Replay marker: runs started before this patch collect no AEO Engine evidence.
 _ENGINE_EVIDENCE = "engine-evidence-v1"
+# Replay marker: runs started before this patch re-analyse every site whenever any site changed.
+_PER_SITE_ANALYSIS = "per-site-analysis-v1"
 
 
 def _failed_specialist_payload(role: str, exc: BaseException) -> dict[str, Any]:
@@ -102,18 +107,35 @@ class PortfolioOptimizationWorkflow:
 
         try:
             context = await self._build_context(request)
+            plan: dict[str, Any] | None = None
             if efficient:
-                shortcut = await self._analysis_shortcut(run_id, request, context)
+                shortcut, prepared = await self._analysis_shortcut(run_id, request, context)
                 if shortcut is not None:
                     return await self._finish(workflow_input, shortcut, retry)
+                if prepared and workflow.patched(_PER_SITE_ANALYSIS):
+                    plan = await self._plan_sites(run_id, request, context)
+                    if plan is not None and plan.get("mode") == REUSE:
+                        reused = _reused(run_id, request, plan)
+                        if reused is not None:
+                            return await self._finish(workflow_input, reused, retry)
+            partial = plan if plan is not None and plan.get("mode") == PARTIAL else None
+            # Per-site: specialists and the verifier see only the changed sites' evidence; the
+            # judge and the grounding gate below see every site's evidence and carried findings.
+            model_context = (
+                scoped_context(context, partial["fresh_sites"]) if partial is not None else context
+            )
             history = await self._load_history()
 
             specialist_payloads = await self._run_specialists(
-                request.objective, context, history, retry, agent_timeout
+                request.objective, model_context, history, retry, agent_timeout
             )
             specialist_payloads = await self._run_verifier_gate(
-                request.objective, specialist_payloads, context, retry, agent_timeout
+                request.objective, specialist_payloads, model_context, retry, agent_timeout
             )
+            if partial is not None:
+                specialist_payloads = specialist_payloads + [
+                    cast(dict[str, Any], item) for item in partial.get("carried_results", [])
+                ]
             specialist_results = [AgentResult.model_validate(item) for item in specialist_payloads]
 
             for result in specialist_results:
@@ -163,6 +185,13 @@ class PortfolioOptimizationWorkflow:
                 interventions=judge_output.interventions,
                 specialist_results=specialist_results,
             )
+            if partial is not None:
+                run_result.notes = [str(partial.get("note", "PER_SITE_ANALYSIS"))[:2000]]
+                run_result.site_analysis = SiteAnalysis(
+                    fresh_sites=partial["fresh_sites"],
+                    carried_sites=partial.get("carried_sites", []),
+                    reasons=partial.get("reasons", {}),
+                )
             return await self._finish(workflow_input, run_result, retry)
         except Exception as exc:
             failure = {"run_id": run_id, "status": "FAILED", "error": str(exc)[:2000]}
@@ -212,13 +241,15 @@ class PortfolioOptimizationWorkflow:
 
     async def _analysis_shortcut(
         self, run_id: str, request: PortfolioRunRequest, context: dict[str, Any]
-    ) -> PortfolioRunResult | None:
+    ) -> tuple[PortfolioRunResult | None, bool]:
         """Skip model calls that cannot change the answer; every skip is recorded on the run.
 
         - No evidence at all: specialists would have nothing citable, and the grounding gate would
           reject every intervention, so no model is called.
         - Inputs identical to a recent fully successful run: that analysis is reused and the run
           records reused_from_run_id. A failed lookup falls through to a fresh analysis.
+
+        Returns (shortcut result or None, whether the run's inputs were prepared and stored).
         """
         if not context.get("evidence"):
             return PortfolioRunResult(
@@ -231,7 +262,7 @@ class PortfolioOptimizationWorkflow:
                     "NO_EVIDENCE: specialists, verifier and judge were not called. "
                     + str(context.get("evidence_note", ""))[:1500]
                 ],
-            )
+            ), False
         try:
             prepared = cast(
                 dict[str, Any],
@@ -243,7 +274,7 @@ class PortfolioOptimizationWorkflow:
                 ),
             )
         except ActivityError:
-            return None
+            return None, False
         prior = prepared.get("result")
         source = prepared.get("reused_from_run_id")
         if not isinstance(prior, dict) or not source:
@@ -261,24 +292,35 @@ class PortfolioOptimizationWorkflow:
                         else f"BUDGET_EXHAUSTED: model spend today {budget.get('spent_usd')} USD "
                         f">= limit {budget.get('limit_usd')} USD; no model calls."
                     ],
-                )
+                ), True
+            return None, True
+        return _reused_run(
+            run_id,
+            request,
+            prior,
+            str(source),
+            str(prepared.get("reuse_note"))
+            if prepared.get("reuse_note")
+            else f"REUSED_ANALYSIS: model inputs identical to run {source} "
+            f"(fingerprint {str(prepared.get('fingerprint', ''))[:16]}); no model calls.",
+        ), True
+
+    async def _plan_sites(
+        self, run_id: str, request: PortfolioRunRequest, context: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Per-site plan (services/site_analysis.py); a failed plan means a full analysis."""
+        try:
+            return cast(
+                dict[str, Any],
+                await workflow.execute_activity(
+                    ledger_plan_site_analysis,
+                    args=[run_id, request.objective, request.mode.value, context],
+                    start_to_close_timeout=timedelta(seconds=60),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                ),
+            )
+        except ActivityError:
             return None
-        return PortfolioRunResult(
-            run_id=run_id,
-            mode=request.mode,
-            status=str(prior.get("status", "NEEDS_VERIFICATION_OR_DATA")),
-            interventions=[Intervention.model_validate(i) for i in prior.get("interventions", [])],
-            specialist_results=[
-                AgentResult.model_validate(i) for i in prior.get("specialist_results", [])
-            ],
-            reused_from_run_id=str(source),
-            notes=[
-                str(prepared.get("reuse_note"))
-                if prepared.get("reuse_note")
-                else f"REUSED_ANALYSIS: model inputs identical to run {source} "
-                f"(fingerprint {str(prepared.get('fingerprint', ''))[:16]}); no model calls."
-            ],
-        )
 
     async def _build_context(self, request: PortfolioRunRequest) -> dict[str, Any]:
         config = await workflow.execute_activity(
@@ -462,6 +504,33 @@ class PortfolioOptimizationWorkflow:
                             finding["verification"] = by_finding[fid]
             merged.append(payload)
         return merged
+
+
+def _reused_run(
+    run_id: str, request: PortfolioRunRequest, prior: dict[str, Any], source: str, note: str
+) -> PortfolioRunResult:
+    return PortfolioRunResult(
+        run_id=run_id,
+        mode=request.mode,
+        status=str(prior.get("status", "NEEDS_VERIFICATION_OR_DATA")),
+        interventions=[Intervention.model_validate(i) for i in prior.get("interventions", [])],
+        specialist_results=[
+            AgentResult.model_validate(i) for i in prior.get("specialist_results", [])
+        ],
+        reused_from_run_id=source,
+        notes=[note],
+    )
+
+
+def _reused(
+    run_id: str, request: PortfolioRunRequest, plan: dict[str, Any]
+) -> PortfolioRunResult | None:
+    """No site changed: the newest clean original analysis is reused whole."""
+    prior, source = plan.get("result"), plan.get("reused_from_run_id")
+    if not isinstance(prior, dict) or not source:
+        return None
+    note = str(plan.get("note") or f"REUSED_ANALYSIS: reusing run {source}; no model calls.")
+    return _reused_run(run_id, request, prior, str(source), note)
 
 
 def _telegram_summary(result: "PortfolioRunResult") -> str:

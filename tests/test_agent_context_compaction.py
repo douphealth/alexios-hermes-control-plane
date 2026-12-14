@@ -74,3 +74,55 @@ def test_judge_uses_evidence_summaries_without_history() -> None:
     assert all("payload" not in item for item in evidence)
     assert "recent_runs" not in compact
     assert "feedback_memory" not in compact
+
+
+# Keys each role saw before the stable-prefix ordering; the ordering changes position only.
+_KEYS_BEFORE = {
+    "diagnostician": {"sites", "mode", "evidence_note", "operating_rules", "evidence"},
+    "strategist": {
+        "sites",
+        "mode",
+        "evidence_note",
+        "operating_rules",
+        "evidence",
+        "recent_runs",
+        "outcome_memory",
+    },
+    "chief_of_staff": {
+        "sites",
+        "mode",
+        "evidence_note",
+        "operating_rules",
+        "evidence",
+        "recent_runs",
+        "feedback_memory",
+        "outcome_memory",
+    },
+    "verifier": {"sites", "mode", "evidence_note", "operating_rules", "evidence"},
+    "judge": {"sites", "mode", "evidence_note", "operating_rules", "evidence", "outcome_memory"},
+}
+
+
+def test_requests_share_a_stable_prefix_and_end_with_the_runs_evidence() -> None:
+    import json
+    import os
+
+    from alexios_hermes_control_plane.activities.agents import _request
+
+    today = {**_context(), "outcome_memory": [{"o": 1}], "evidence_note": "GSC: 9 sites."}
+    tomorrow = {**today, "evidence_note": "GSC: 8 sites.", "evidence": _context()["evidence"][:1]}
+    tomorrow["evidence"][0]["payload_hash"] = "hash-pages-2"
+    for role, keys in _KEYS_BEFORE.items():
+        first = _compact_context_for_role(role, today)
+        assert set(first) == keys  # same content the model saw before
+        assert list(first)[:3] == ["sites", "mode", "operating_rules"]
+        assert list(first)[-2:] == ["evidence_note", "evidence"]
+        results = ("Specialist results", [{"findings": []}])
+        a = _request("grow", first, results)
+        b = _request("grow", _compact_context_for_role(role, tomorrow), results)
+        assert a.startswith("Objective: grow\nContext JSON: {")
+        assert a.endswith('\nSpecialist results: [{"findings":[]}]')
+        shared = os.path.commonprefix([a, b])
+        # Everything up to this run's evidence note is a cacheable prefix shared across runs.
+        assert shared.endswith('"evidence_note":"GSC: ')
+        assert json.loads(a.split("Context JSON: ", 1)[1].split("\n", 1)[0]) == first

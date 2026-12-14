@@ -24,9 +24,13 @@ EVIDENCE = [
 
 def reset(**scenario: Any) -> None:
     SCENARIO.clear()
-    SCENARIO.update({"evidence": EVIDENCE, "reuse": None, "verifier": True})
+    SCENARIO.update({"evidence": EVIDENCE, "reuse": None, "verifier": True, "seen": {}})
     SCENARIO.update(scenario)
     CALLS.clear()
+
+
+def _seen(name: str, value: Any) -> None:
+    SCENARIO["seen"][name] = value
 
 
 def _record(name: str) -> None:
@@ -98,6 +102,7 @@ async def engine_evidence(sites: list[dict[str, str]]) -> dict[str, Any]:
 @activity.defn(name="run_specialist")
 async def specialist(role: str, objective: str, context: dict[str, Any]) -> dict[str, Any]:
     _record(f"run_specialist:{role}")
+    _seen(f"specialist:{role}", context)
     evidence_ids = [item["evidence_id"] for item in context["evidence"]][:1]
     return {
         "status": "SUCCESS",
@@ -136,6 +141,7 @@ async def verifier(
     objective: str, payloads: list[dict[str, Any]], context: dict[str, Any]
 ) -> dict[str, Any]:
     _record("run_verifier")
+    _seen("verifier", payloads)
     verdicts = [
         {"finding_id": finding["finding_id"], "verdict": "GROUNDED", "reason": "fixture"}
         for payload in payloads
@@ -149,6 +155,7 @@ async def judge(
     objective: str, payloads: list[dict[str, Any]], context: dict[str, Any]
 ) -> dict[str, Any]:
     _record("run_judge")
+    _seen("judge", (payloads, context))
     return {
         "judge_output": {"interventions": [intervention()]},
         "telemetry": {"agent": "judge", "model": "fixture-model", "prompt_version": "fixture"},
@@ -181,6 +188,17 @@ async def prepare_analysis(
     }
 
 
+@activity.defn(name="ledger_plan_site_analysis")
+async def plan_site_analysis(
+    run_id: str, objective: str, mode: str, context: dict[str, Any]
+) -> dict[str, Any]:
+    _record("ledger_plan_site_analysis")
+    plan = SCENARIO.get("plan") or {"mode": "FULL", "reasons": {}}
+    if plan == "fail":
+        raise RuntimeError("plan unavailable")
+    return dict(plan)
+
+
 @activity.defn(name="notify_telegram")
 async def notify(chat_id: int, message: str) -> None:
     _record("notify_telegram")
@@ -204,5 +222,6 @@ ACTIVITIES = [
     record_agent,
     complete_run,
     prepare_analysis,
+    plan_site_analysis,
     notify,
 ]

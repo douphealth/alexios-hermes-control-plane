@@ -1,9 +1,13 @@
 """PortfolioOptimizationWorkflow: replay compatibility and model-call avoidance.
 
-* Replay: histories recorded from the pre-patch workflow (scripts/record_portfolio_history.py)
-  replay deterministically on the current code, so in-flight runs keep calling every model.
+* Replay: histories recorded from earlier versions of the workflow
+  (scripts/record_portfolio_history.py: v1 before analysis-efficiency-v1, v2 before
+  per-site-analysis-v1) replay deterministically on the current code, and forcing the newest
+  marker onto the v2 history fails replay (so the replay test is not vacuous).
 * No evidence: no specialist, verifier or judge activity runs; the run says why.
 * Identical inputs: an earlier fully successful analysis is reused explicitly.
+* Per-site analysis: specialists and the verifier see only the changed sites; carried findings
+  reach the judge with their verdicts and provenance; no change reuses; all changed = full run.
 """
 
 import json
@@ -16,6 +20,7 @@ import asyncpg  # type: ignore[import-untyped]
 import portfolio_fakes as fakes
 import pytest
 from temporal_fakes import intervention
+from temporalio import workflow
 from temporalio.client import WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
@@ -29,15 +34,34 @@ FIXTURES = Path(__file__).parent / "fixtures"
 MODEL_ACTIVITIES = ("run_specialist", "run_verifier", "run_judge")
 
 
-@pytest.mark.parametrize("fixture", sorted(p.name for p in FIXTURES.glob("portfolio_v1_*.json")))
-async def test_legacy_histories_replay_on_current_code(fixture: str) -> None:
-    history = WorkflowHistory.from_json(
+def _history(fixture: str) -> WorkflowHistory:
+    return WorkflowHistory.from_json(
         "portfolio-legacy", (FIXTURES / fixture).read_text(encoding="utf-8")
     )
-    replayer = Replayer(
+
+
+def _replayer() -> Replayer:
+    return Replayer(
         workflows=[PortfolioOptimizationWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
     )
-    await replayer.replay_workflow(history)
+
+
+@pytest.mark.parametrize("fixture", sorted(p.name for p in FIXTURES.glob("portfolio_v*_*.json")))
+async def test_legacy_histories_replay_on_current_code(fixture: str) -> None:
+    await _replayer().replay_workflow(_history(fixture))
+
+
+async def test_forcing_the_per_site_marker_on_an_older_history_fails_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The v2 history went from ledger_prepare_analysis straight to the specialists; with
+    per-site-analysis-v1 forced on, the workflow schedules ledger_plan_site_analysis instead."""
+    real = workflow.patched
+    monkeypatch.setattr(
+        workflow, "patched", lambda patch_id: patch_id == "per-site-analysis-v1" or real(patch_id)
+    )
+    with pytest.raises(workflow.NondeterminismError):
+        await _replayer().replay_workflow(_history("portfolio_v2_full_analysis.json"))
 
 
 async def run(**scenario: Any) -> dict[str, Any]:
@@ -85,6 +109,120 @@ async def test_fresh_inputs_run_the_full_analysis() -> None:
     assert any(c.startswith("run_specialist:") for c in fakes.CALLS)
     assert result["status"] == "DONE"
     assert "reused_from_run_id" not in result and "notes" not in result
+
+
+OTHER_SITE = {
+    **fakes.EVIDENCE[0],
+    "evidence_id": "gsc:plantastichaven:page_summary:x",
+    "site_id": "plantastichaven",
+    "payload_hash": "def456",
+}
+
+
+def _carried(verification: str = "GROUNDED") -> dict[str, Any]:
+    return {
+        "status": "SUCCESS",
+        "summary": "Carried forward from run portfolio-earlier for plantastichaven",
+        "findings": [
+            {
+                "finding_id": "strategist:f9@portfolio-earlier",
+                "category": "ctr",
+                "title": "Title rewrite",
+                "summary": "s",
+                "impact": 5,
+                "confidence": 0.7,
+                "evidence_ids": [OTHER_SITE["evidence_id"]],
+                "recommended_action": "rewrite",
+                "verification": verification,
+                "reused_from_run_id": "portfolio-earlier",
+            }
+        ],
+        "evidence_ids": [OTHER_SITE["evidence_id"]],
+        "assumptions": [],
+        "error": None,
+        "agent": "strategist",
+        "model": "carried-forward",
+        "prompt_version": "fixture",
+        "provider_request_id": None,
+        "latency_ms": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+    }
+
+
+PARTIAL_PLAN = {
+    "mode": "PARTIAL",
+    "fresh_sites": ["gearuptofit"],
+    "reasons": {"gearuptofit": ["gearuptofit|page_summary: changed"]},
+    "carried_sites": [
+        {
+            "site_id": "plantastichaven",
+            "reused_from_run_id": "portfolio-earlier",
+            "findings_carried": 1,
+            "findings_dropped": 2,
+        }
+    ],
+    "carried_results": [_carried()],
+    "note": "PER_SITE_ANALYSIS: re-analysed 1 of 2 sites",
+}
+
+
+async def test_per_site_reanalyses_only_changed_sites_and_carries_the_rest() -> None:
+    result = await run(evidence=[fakes.EVIDENCE[0], OTHER_SITE], plan=PARTIAL_PLAN)
+    assert "ledger_plan_site_analysis" in fakes.CALLS
+    seen = fakes.SCENARIO["seen"]
+    for role in ("diagnostician", "strategist", "chief_of_staff"):
+        context = seen[f"specialist:{role}"]
+        assert [e["site_id"] for e in context["evidence"]] == ["gearuptofit"]
+        assert "Per-site analysis" in context["evidence_note"]
+    verified_ids = [f["finding_id"] for p in seen["verifier"] for f in p["findings"]]
+    assert verified_ids and not any("@" in fid for fid in verified_ids)  # carried: not re-verified
+    payloads, judge_context = seen["judge"]
+    assert {e["site_id"] for e in judge_context["evidence"]} == {"gearuptofit", "plantastichaven"}
+    carried = [f for p in payloads for f in p["findings"] if f.get("reused_from_run_id")]
+    assert carried == _carried()["findings"]  # verdict and provenance preserved
+    assert result["status"] == "DONE"
+    assert result["notes"] == ["PER_SITE_ANALYSIS: re-analysed 1 of 2 sites"]
+    assert result["site_analysis"] == {
+        "fresh_sites": ["gearuptofit"],
+        "carried_sites": PARTIAL_PLAN["carried_sites"],
+        "reasons": PARTIAL_PLAN["reasons"],
+    }
+    stored = [r for r in result["specialist_results"] if r["model"] == "carried-forward"]
+    assert stored[0]["findings"][0]["reused_from_run_id"] == "portfolio-earlier"
+    fresh = [r for r in result["specialist_results"] if r["model"] != "carried-forward"]
+    assert all("reused_from_run_id" not in f for r in fresh for f in r["findings"])
+    assert "reused_from_run_id" not in result
+
+
+async def test_per_site_no_change_reuses_the_latest_analysis_whole() -> None:
+    first = await run()
+    plan = {
+        "mode": "REUSE",
+        "reused_from_run_id": "portfolio-latest",
+        "result": first,
+        "note": "REUSED_ANALYSIS: no site's evidence changed materially",
+    }
+    result = await run(plan=plan)
+    assert model_calls() == []
+    assert result["reused_from_run_id"] == "portfolio-latest"
+    assert result["notes"] == [plan["note"]]
+    assert result["interventions"] == first["interventions"]
+
+
+@pytest.mark.parametrize("plan", [None, "fail", {"mode": "FULL", "reasons": {}}])
+async def test_per_site_every_site_changed_or_plan_unavailable_runs_the_full_analysis(
+    plan: Any,
+) -> None:
+    result = await run(evidence=[fakes.EVIDENCE[0], OTHER_SITE], plan=plan)
+    for role in ("diagnostician", "strategist", "chief_of_staff"):
+        context = fakes.SCENARIO["seen"][f"specialist:{role}"]
+        assert len(context["evidence"]) == 2
+        assert "Per-site" not in context["evidence_note"]
+    assert len(model_calls()) == 5
+    assert "site_analysis" not in result and "notes" not in result
+    assert result["status"] == "DONE"
 
 
 async def test_identical_inputs_reuse_prior_analysis_explicitly() -> None:

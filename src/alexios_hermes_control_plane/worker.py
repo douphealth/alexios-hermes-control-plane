@@ -20,6 +20,7 @@ from alexios_hermes_control_plane.activities.index_engine import collect_index_e
 from alexios_hermes_control_plane.activities.ledger import (
     ledger_complete_run,
     ledger_create_run,
+    ledger_plan_site_analysis,
     ledger_prepare_analysis,
     ledger_recent_feedback,
     ledger_recent_runs,
@@ -100,6 +101,7 @@ async def main() -> None:
             ledger_create_run,
             ledger_record_agent_result,
             ledger_complete_run,
+            ledger_plan_site_analysis,
             ledger_prepare_analysis,
             ledger_recent_runs,
             ledger_recent_feedback,

@@ -74,19 +74,33 @@ def _bounded_list(context: dict[str, Any], key: str, limit: int) -> list[Any]:
 
 
 def _compact_context_for_role(role: str, context: dict[str, Any]) -> dict[str, Any]:
-    """Return a small role-specific model context while preserving evidence provenance."""
+    """Return a small role-specific model context while preserving evidence provenance.
+
+    Keys are ordered from stable to run-specific (portfolio and rules, then memory, then this
+    run's evidence note and evidence) so consecutive requests share the longest possible prefix
+    for provider prompt caching; the content is the same in any order."""
     compact: dict[str, Any] = {
         "sites": deepcopy(context.get("sites", [])),
         "mode": context.get("mode", "READ_ONLY"),
-        "evidence_note": context.get("evidence_note", ""),
         "operating_rules": deepcopy(context.get("operating_rules", [])),
     }
+
+    if role == "strategist":
+        compact["outcome_memory"] = _bounded_list(context, "outcome_memory", 10)
+        compact["recent_runs"] = _bounded_list(context, "recent_runs", 3)
+    elif role == "chief_of_staff":
+        compact["feedback_memory"] = _bounded_list(context, "feedback_memory", 10)
+        compact["outcome_memory"] = _bounded_list(context, "outcome_memory", 15)
+        compact["recent_runs"] = _bounded_list(context, "recent_runs", 5)
+    elif role == "judge":
+        compact["outcome_memory"] = _bounded_list(context, "outcome_memory", 10)
 
     raw_evidence = context.get("evidence", [])
     evidence: list[dict[str, Any]] = []
     if isinstance(raw_evidence, list):
         evidence = [item for item in raw_evidence if isinstance(item, dict)]
 
+    compact["evidence_note"] = context.get("evidence_note", "")
     if role in {"chief_of_staff", "judge"}:
         compact["evidence"] = [_evidence_summary(item) for item in evidence]
     else:
@@ -96,17 +110,15 @@ def _compact_context_for_role(role: str, context: dict[str, Any]) -> dict[str, A
         row_limit = _ROLE_ROW_LIMITS.get(role, 8)
         compact["evidence"] = [_compact_evidence_item(item, row_limit) for item in evidence]
 
-    if role == "strategist":
-        compact["recent_runs"] = _bounded_list(context, "recent_runs", 3)
-        compact["outcome_memory"] = _bounded_list(context, "outcome_memory", 10)
-    elif role == "chief_of_staff":
-        compact["recent_runs"] = _bounded_list(context, "recent_runs", 5)
-        compact["feedback_memory"] = _bounded_list(context, "feedback_memory", 10)
-        compact["outcome_memory"] = _bounded_list(context, "outcome_memory", 15)
-    elif role == "judge":
-        compact["outcome_memory"] = _bounded_list(context, "outcome_memory", 10)
-
     return compact
+
+
+def _request(objective: str, model_context: dict[str, Any], *tail: tuple[str, Any]) -> str:
+    """The user message: the objective, then the context JSON (stable keys first, evidence last),
+    then run-specific results. Instructions and the output schema precede it in every adapter."""
+    parts = [f"Objective: {objective}", f"Context JSON: {_compact_json(model_context)}"]
+    parts.extend(f"{label}: {_compact_json(value)}" for label, value in tail)
+    return "\n".join(parts)
 
 
 def _eligible_specialist_results(
@@ -153,10 +165,12 @@ def _not_invoked(agent: str) -> dict[str, Any]:
 
 
 def _force_unverified(output: SpecialistOutput) -> SpecialistOutput:
-    """Specialists may propose findings, but only the independent verifier can ground them."""
+    """Specialists may propose findings, but only the independent verifier can ground them, and
+    only the control plane labels a finding as carried forward from an earlier run."""
     copied = output.model_copy(deep=True)
     copied.findings = [
-        finding.model_copy(update={"verification": "UNVERIFIED"}) for finding in copied.findings
+        finding.model_copy(update={"verification": "UNVERIFIED", "reused_from_run_id": None})
+        for finding in copied.findings
     ]
     return copied
 
@@ -179,7 +193,7 @@ async def run_specialist(role: str, objective: str, context: dict[str, Any]) -> 
     outcome = await _infer(
         role,
         ROLE_PROMPTS[role],
-        f"Objective: {objective}\nContext JSON: {_compact_json(model_context)}",
+        _request(objective, model_context),
         SpecialistOutput,
         f"ahcp:{role}:{PROMPT_VERSION}",
     )
@@ -228,11 +242,7 @@ async def run_verifier(
     outcome = await _infer(
         "verifier",
         ROLE_PROMPTS["verifier"],
-        (
-            f"Objective: {objective}\n"
-            f"Context JSON: {_compact_json(model_context)}\n"
-            f"Specialist results: {_compact_json(specialist_results)}"
-        ),
+        _request(objective, model_context, ("Specialist results", specialist_results)),
         VerifierOutput,
         f"ahcp:verifier:{PROMPT_VERSION}",
     )
@@ -271,11 +281,7 @@ async def run_judge(
     outcome = await _infer(
         "judge",
         ROLE_PROMPTS["judge"],
-        (
-            f"Objective: {objective}\n"
-            f"Context JSON: {_compact_json(model_context)}\n"
-            f"Eligible specialist results: {_compact_json(eligible_results)}"
-        ),
+        _request(objective, model_context, ("Eligible specialist results", eligible_results)),
         JudgeOutput,
         f"ahcp:judge:{PROMPT_VERSION}",
     )
