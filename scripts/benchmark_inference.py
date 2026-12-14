@@ -21,20 +21,33 @@ GA4/Bing evidence Hermes collects from the exports as they stood that day (rows 
 day are dropped, the pull date is the day); the Bing crawl-issue list has no history and is held
 at its current snapshot.
 
-  python scripts/benchmark_inference.py <gsc_dir> [--exports=<dir>] [--material-hours=N] [--json]
+With --per-site the same schedule also runs through the per-site decision chain the workflow uses
+under per-site-analysis-v1, with the production functions: exact reuse, then whole-run
+immaterial reuse against original analyses that carried no site, then services/site_analysis.plan
+(each site against its own latest original analysis): no site changed = reuse, some changed =
+those sites re-analysed (5 calls, a smaller prompt), all changed = full analysis. It reports model
+calls, site-analyses, the specialists' context size and, for carried sites, how often the
+evidence ids their findings would cite were still current (a carried finding needs all of them).
+
+  python scripts/benchmark_inference.py <gsc_dir> [--exports=<dir>] [--material-hours=N]
+      [--per-site] [--json]
 """
 
 import csv
 import json
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 from alexios_hermes_control_plane.activities import ace_exports
+from alexios_hermes_control_plane.activities.agents import _compact_context_for_role
+from alexios_hermes_control_plane.prompts import SPECIALIST_ROLES
+from alexios_hermes_control_plane.services import site_analysis
 from alexios_hermes_control_plane.services.fingerprint import analysis_fingerprint
-from alexios_hermes_control_plane.services.materiality import material_changes, signature
+from alexios_hermes_control_plane.services.materiality import item_site, material_changes, signature
 
 WINDOW = 28
 LAG = 3
@@ -182,12 +195,17 @@ def export_evidence(site: str, root: Path, day: date) -> list[dict[str, Any]]:
     return out
 
 
-def simulate(
-    root: Path,
-    only: list[str] | None = None,
-    material_hours: int = 72,
-    exports: Path | None = None,
-) -> dict[str, Any]:
+COMMON: dict[str, Any] = {
+    "objective": "grow",
+    "mode": "READ_ONLY",
+    "prompt_version": "p",
+    "routing": {},
+}
+
+
+def _schedule(
+    root: Path, only: list[str] | None, exports: Path | None
+) -> tuple[list[str], list[date], Callable[[date], dict[str, Any]]]:
     sites = only or sorted(p.name for p in root.iterdir() if (p / "daily.csv").exists())
     last = max(date.fromisoformat(_read(root / s / "daily.csv")[-1]["date"]) for s in sites)
     first = min(date.fromisoformat(_read(root / s / "daily.csv")[0]["date"]) for s in sites)
@@ -210,13 +228,27 @@ def simulate(
             "operating_rules": [],
         }
 
-    common: dict[str, Any] = {
-        "objective": "grow",
-        "mode": "READ_ONLY",
-        "prompt_version": "p",
-        "routing": {},
-    }
+    return sites, days, context
+
+
+def _specialist_bytes(context: dict[str, Any]) -> int:
+    """Size of the context JSON the three specialists receive (activities/agents.py)."""
+    return sum(
+        len(json.dumps(_compact_context_for_role(role, context), separators=(",", ":")))
+        for role in SPECIALIST_ROLES
+    )
+
+
+def simulate(
+    root: Path,
+    only: list[str] | None = None,
+    material_hours: int = 72,
+    exports: Path | None = None,
+) -> dict[str, Any]:
+    sites, days, context = _schedule(root, only, exports)
+    common = COMMON
     before = after = 0
+    before_bytes = after_bytes = 0
     originals: list[tuple[int, dict[str, Any]]] = []  # (hour, signature) of fresh analyses
     exact_seen: list[tuple[int, str]] = []
     reasons: dict[str, int] = defaultdict(int)
@@ -228,6 +260,7 @@ def simulate(
         material = signature(context=ctx, **common)
         exact_hit = any(fp == exact and hour - h <= EXACT_HOURS for h, fp in exact_seen)
         before += 0 if exact_hit else 1
+        before_bytes += 0 if exact_hit else _specialist_bytes(ctx)
         fresh = True
         why: list[str] = []
         if exact_hit:
@@ -241,6 +274,7 @@ def simulate(
             why = ["first run"]
         if fresh:
             after += 1
+            after_bytes += _specialist_bytes(ctx)
             originals.append((hour, material))
             exact_seen.append((hour, exact))
             for reason in why:
@@ -251,8 +285,18 @@ def simulate(
         "sites": sites,
         "simulated_daily_runs": runs,
         "window_ends": [days[0].isoformat(), days[-1].isoformat()],
-        "before": {"fresh_analyses": before, "model_calls": before * CALLS_PER_ANALYSIS},
-        "after": {"fresh_analyses": after, "model_calls": after * CALLS_PER_ANALYSIS},
+        "before": {
+            "fresh_analyses": before,
+            "model_calls": before * CALLS_PER_ANALYSIS,
+            "site_analyses": before * len(sites),
+            "specialist_context_bytes": before_bytes,
+        },
+        "after": {
+            "fresh_analyses": after,
+            "model_calls": after * CALLS_PER_ANALYSIS,
+            "site_analyses": after * len(sites),
+            "specialist_context_bytes": after_bytes,
+        },
         "reduction_pct": round((1 - after / before) * 100, 1) if before else None,
         "fresh_reasons": dict(sorted(reasons.items())),
         "timeline": timeline,
@@ -271,6 +315,8 @@ def simulate(
 
 
 def _reason_kind(reason: str) -> str:
+    if reason == site_analysis.NO_ORIGINAL:
+        return "no original of the site within the window"
     if "top 5 changed" in reason:
         return "top-5 pages changed"
     if "position" in reason:
@@ -284,9 +330,10 @@ def _reason_kind(reason: str) -> str:
 
 
 def per_site(root: Path, material_hours: int = 72, exports: Path | None = None) -> dict[str, Any]:
-    """Upper bound for a per-site incremental design (not implemented): each site re-analysed
-    only when its own evidence changed materially. Counted in site-analyses, the unit that
-    drives prompt size (the portfolio prompt carries every site's evidence)."""
+    """Each site simulated on its own: re-analysed only when its own evidence changed materially.
+    The bound the per-site design approaches; simulate_per_site measures the design itself.
+    Counted in site-analyses, the unit that drives prompt size (the portfolio prompt carries every
+    site's evidence)."""
     sites = sorted(p.name for p in root.iterdir() if (p / "daily.csv").exists())
     fresh = {
         s: simulate(root, [s], material_hours, exports)["after"]["fresh_analyses"] for s in sites
@@ -302,6 +349,96 @@ def per_site(root: Path, material_hours: int = 72, exports: Path | None = None) 
     }
 
 
+def simulate_per_site(
+    root: Path, material_hours: int = MATERIAL_HOURS, exports: Path | None = None
+) -> dict[str, Any]:
+    """The per-site-analysis-v1 decision chain (see the module docstring) on the same schedule."""
+    sites, days, context = _schedule(root, None, exports)
+    runs: list[dict[str, Any]] = []  # analyses that made model calls, oldest first
+    outcomes: dict[str, int] = defaultdict(int)
+    calls = site_analyses = context_bytes = 0
+    carried_total = carried_all_current = 0
+    reasons: dict[str, int] = defaultdict(int)  # first reason per re-analysed site
+    kinds_kept: dict[str, list[int]] = defaultdict(lambda: [0, 0])  # kind -> [current, carried]
+    timeline = []
+    for index, end in enumerate(days):
+        hour = index * 24
+        ctx = context(end)
+        exact = analysis_fingerprint(context=ctx, **COMMON)
+        material = signature(context=ctx, **COMMON)
+        ids = {
+            (item_site(item), str(item["kind"])): str(item["evidence_id"])
+            for item in ctx["evidence"]
+        }
+        recent = [r for r in reversed(runs) if hour - r["hour"] <= material_hours]
+        entry: dict[str, Any] = {"window_end": end.isoformat()}
+        if any(r["exact"] == exact and hour - r["hour"] <= EXACT_HOURS for r in recent):
+            entry["outcome"] = "exact reuse"
+        elif any(
+            not r["carried"] and not material_changes(r["material"], material) for r in recent
+        ):
+            entry["outcome"] = "whole-run immaterial reuse"
+        else:
+            priors = [
+                site_analysis.PriorAnalysis(
+                    r["run_id"],
+                    r["material"],
+                    {"site_analysis": {"carried_sites": [{"site_id": s} for s in r["carried"]]}},
+                )
+                for r in recent
+            ]
+            plan = site_analysis.plan(material, priors)
+            if plan.mode == site_analysis.REUSE:
+                entry["outcome"] = "per-site reuse (no site changed)"
+            else:
+                fresh = sorted(plan.changed) if plan.mode == site_analysis.PARTIAL else plan.sites
+                scoped = site_analysis.scoped_context(ctx, fresh) if fresh != plan.sites else ctx
+                calls += CALLS_PER_ANALYSIS
+                site_analyses += len(fresh)
+                context_bytes += _specialist_bytes(scoped)
+                carried = sorted(plan.origins) if plan.mode == site_analysis.PARTIAL else []
+                origin_ids = {r["run_id"]: r["ids"] for r in recent}
+                for site in carried:
+                    before = origin_ids[plan.origins[site]]
+                    own = [key for key in before if key[0] == site]
+                    current = [key for key in own if ids.get(key) == before[key]]
+                    carried_total += 1
+                    carried_all_current += len(current) == len(own)
+                    for key in own:
+                        kinds_kept[key[1]][0] += ids.get(key) == before[key]
+                        kinds_kept[key[1]][1] += 1
+                entry.update({"outcome": plan.mode.lower(), "fresh_sites": fresh})
+                for site in fresh:
+                    why = plan.changed.get(site) or ["every site changed"]
+                    reasons[_reason_kind(why[0])] += 1
+                runs.append(
+                    {
+                        "run_id": f"run-{index}",
+                        "hour": hour,
+                        "exact": exact,
+                        "material": material,
+                        "carried": carried,
+                        "ids": ids,
+                    }
+                )
+        outcomes[entry["outcome"]] += 1
+        timeline.append(entry)
+    return {
+        "model_calls": calls,
+        "runs_with_model_calls": len(runs),
+        "site_analyses": site_analyses,
+        "specialist_context_bytes": context_bytes,
+        "outcomes": dict(sorted(outcomes.items())),
+        "fresh_site_reasons": dict(sorted(reasons.items())),
+        "carried_site_runs": carried_total,
+        "carried_site_runs_all_evidence_ids_current": carried_all_current,
+        "carried_evidence_ids_current_by_kind": {
+            kind: f"{kept}/{total}" for kind, (kept, total) in sorted(kinds_kept.items())
+        },
+        "timeline": timeline,
+    }
+
+
 def main() -> None:
     hours = MATERIAL_HOURS
     exports: Path | None = None
@@ -312,6 +449,8 @@ def main() -> None:
             exports = Path(arg.split("=", 1)[1])
     result = simulate(Path(sys.argv[1]), material_hours=hours, exports=exports)
     result["per_site_upper_bound"] = per_site(Path(sys.argv[1]), hours, exports)
+    if "--per-site" in sys.argv:
+        result["per_site"] = simulate_per_site(Path(sys.argv[1]), hours, exports)
     if "--json" in sys.argv:
         print(json.dumps(result, indent=1))  # noqa: T201
         return
@@ -329,6 +468,20 @@ def main() -> None:
         f"({result['per_site_upper_bound']['reduction_pct']}%)\n"
         f"limits: {'; '.join(result['limits'])}"
     )
+    if "per_site" in result:
+        ps, after = result["per_site"], result["after"]
+        print(  # noqa: T201
+            f"per-site (per-site-analysis-v1): {ps['model_calls']} model calls in "
+            f"{ps['runs_with_model_calls']} runs, {ps['site_analyses']} site-analyses "
+            f"(portfolio-level: {after['model_calls']} calls, {after['site_analyses']}); "
+            f"specialist context {ps['specialist_context_bytes']} bytes "
+            f"(portfolio-level: {after['specialist_context_bytes']})\n"
+            f"  outcomes: {ps['outcomes']}\n"
+            f"  why sites were re-analysed: {ps['fresh_site_reasons']}\n"
+            f"  carried site-runs: {ps['carried_site_runs']}, with every evidence id still "
+            f"current: {ps['carried_site_runs_all_evidence_ids_current']}; ids current by kind: "
+            f"{ps['carried_evidence_ids_current_by_kind']}"
+        )
 
 
 if __name__ == "__main__":
