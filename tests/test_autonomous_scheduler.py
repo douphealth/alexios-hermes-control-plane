@@ -97,6 +97,7 @@ async def test_operator_trigger_runs_current_interval_once(env: WorkflowEnvironm
     # The run is still pending (no worker), so a second trigger must not start another.
     assert await sched.trigger_current_interval(env.client, config) is False
 
+
 def test_measurement_can_run_with_growth_writes_disabled() -> None:
     config = settings(
         autonomous_growth_enabled=False,

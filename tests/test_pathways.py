@@ -259,6 +259,7 @@ async def test_authorized_evidence_snapshot_is_not_overwritten(database: None) -
     assert row["state"] == "AUTHORIZED"
     assert row["evidence_ids"] == item["evidence_ids"]
 
+
 def test_short_ids_join_with_domain_evidence() -> None:
     registry = [{"site_id": "x", "site": "x.test"}]
     technical = {**_technical(), "site_id": "x"}

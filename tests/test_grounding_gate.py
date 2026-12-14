@@ -213,6 +213,7 @@ def test_grounding_fields_are_hidden_from_the_model_output_schema() -> None:
     properties = schema["$defs"]["Intervention"]["properties"]
     assert not {"production_eligible", "finding_ids", "grounding"} & set(properties)
 
+
 def test_grounding_resolves_registered_short_site_id() -> None:
     sites = [
         {"site": "gearuptofit.com", "site_id": "gearuptofit"},

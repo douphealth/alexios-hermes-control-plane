@@ -101,6 +101,7 @@ async def test_unreachable_site_is_a_collection_error_not_evidence(
     assert result["evidence"] == []
     assert any("UNREACHABLE" in error for error in result["errors"])
 
+
 async def test_sitemap_change_alters_evidence_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     extra_sitemap = False
 
