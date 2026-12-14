@@ -33,6 +33,8 @@ _TABLES = (
     "integration_health",
     "opportunities",
     "opportunity_events",
+    "learning_runs",
+    "learning_calibration",
 )
 
 

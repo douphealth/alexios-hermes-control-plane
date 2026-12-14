@@ -1,16 +1,22 @@
 """Learning from recorded outcomes: execution success kept apart from measured impact.
 
-Execution = what happened to the write (validated, rolled back). Impact = Search Console change on
-the changed URL over 7/14/28-day windows against the same-length baseline before the change, from
-autonomous_measurements (only windows whose days were all reported, status OK, with an OK
-baseline). Groups: intervention (mutation_type), site, and opportunity code.
+Execution = what happened to the write (validated, rolled back). Two impact estimates, reported
+side by side and never merged:
 
-Method and its limits, reported with every result:
-  - per-mutation effect = window clicks - baseline clicks (and the CTR / position change);
-  - mean with a 90% Student-t interval; fewer than MIN_N measurements -> INSUFFICIENT_DATA;
-  - verdict IMPROVED / WORSENED only when the whole interval is on one side of zero;
-  - no matched control or holdout yet: site-wide trends and seasonality are not removed, so a
-    verdict is evidence about the changed URLs, not a causal estimate.
+  * pre/post (`impact`, `by_model_prompt`): Search Console change on the URL Hermes changed over
+    7/14/28-day windows against the same-length baseline before the change, from
+    autonomous_measurements (only windows whose days were all reported, status OK, with an OK
+    baseline). Groups: intervention (mutation_type), site, opportunity code, and Hermes' model
+    and prompt version as the ledger records them. Nothing is controlled for: site-wide trends,
+    seasonality and core updates are inside the number.
+  * matched-control difference-in-differences (`did`, `calibration`): every engine's edits
+    (ACE, the AEO Engine, the Index Engine, Hermes) on weekly Search Console page data against
+    unedited same-site pages matched on baseline traffic (services/causal.py). Computed daily by
+    the scheduler (services/calibration.py) and read here from learning_runs and
+    learning_calibration, never recomputed per request.
+
+Both: mean with a 90% Student-t interval; fewer than MIN_N values -> INSUFFICIENT_DATA; verdict
+IMPROVED / WORSENED only when the whole interval is on one side of zero.
 """
 
 import json
@@ -23,8 +29,15 @@ from alexios_hermes_control_plane.db import pool
 MIN_N = 5
 WINDOWS = (7, 14, 28)
 METHOD = (
-    "pre/post on the changed URL vs the same-length baseline; 90% Student-t interval; "
-    "no matched control or holdout (site-wide trends are not removed)"
+    "Two estimates, kept apart. Pre/post (impact, by model and prompt): Search Console clicks on "
+    "the URL Hermes changed over 7/14/28 days against the same-length window before it; nothing "
+    "is controlled for, so site-wide trends, seasonality and core updates are inside the number. "
+    "Difference-in-differences (did, calibration): each edit by any engine on weekly page data "
+    "against up to 5 unedited pages of the same site matched on baseline clicks, impressions and "
+    "position; shared shocks (seasonality, core updates) are removed only to the extent those "
+    "controls share them, and the engines' choice of which pages to edit is not controlled for "
+    "(observational). Both: 90% Student-t intervals, at least 5 per group, a verdict only when "
+    "the interval excludes zero"
 )
 # Two-sided 90% Student-t critical values by degrees of freedom (1.645 beyond 30).
 _T90 = {
@@ -158,7 +171,100 @@ async def report() -> dict[str, Any]:
         "min_n": MIN_N,
         "execution": [dict(row) for row in execution],
         "impact": impact,
+        "by_model_prompt": await _by_model_prompt(connection_pool),
+        "did": await _did(connection_pool),
+        "calibration": await _calibration(connection_pool),
     }
+
+
+async def _by_model_prompt(connection_pool: Any) -> list[dict[str, Any]]:
+    """Hermes' own mutations by the implementer's model and the analysis prompt version, where
+    the ledger records them (inference_attempts, agent_results): execution counts and the
+    28-day pre/post click change (uncontrolled, like `impact`)."""
+    rows = await connection_pool.fetch(
+        """
+        SELECT m.mutation_id, m.status, m.rolled_back,
+               (SELECT a.model FROM inference_attempts a
+                 WHERE a.run_id = m.workflow_id AND a.role = 'implementer'
+                   AND a.state IN ('SUCCEEDED', 'CACHE_HIT', 'SHARED_HIT')
+                 ORDER BY a.created_at DESC LIMIT 1) AS model,
+               (SELECT r.prompt_version FROM agent_results r
+                 WHERE r.run_id IN (m.workflow_id, m.workflow_id || '-analysis')
+                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS prompt_version,
+               x.clicks - x.baseline_clicks AS click_change
+        FROM autonomous_mutations m
+        LEFT JOIN autonomous_measurements x
+          ON x.mutation_id = m.mutation_id AND x.window_days = 28
+         AND x.status = 'OK' AND x.baseline_status = 'OK'
+        ORDER BY m.mutation_id
+        """
+    )
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (row["model"] or "not recorded", row["prompt_version"] or "not recorded")
+        slot = groups.setdefault(
+            key, {"mutations": 0, "validated": 0, "rolled_back": 0, "changes": []}
+        )
+        slot["mutations"] += 1
+        slot["validated"] += int(row["status"] == "VALIDATED" and not row["rolled_back"])
+        slot["rolled_back"] += int(bool(row["rolled_back"]))
+        if row["click_change"] is not None and not row["rolled_back"]:
+            slot["changes"].append(float(row["click_change"]))
+    return [
+        {
+            "model": model,
+            "prompt_version": prompt,
+            "mutations": slot["mutations"],
+            "validated": slot["validated"],
+            "rolled_back": slot["rolled_back"],
+            "click_change_28d": interval(slot["changes"]),
+        }
+        for (model, prompt), slot in sorted(groups.items())
+    ]
+
+
+async def _did(connection_pool: Any) -> dict[str, Any]:
+    """The latest stored difference-in-differences run (status OK or PARTIAL) and the latest
+    attempt, from learning_runs; NOT_COMPUTED until the scheduler has run it once."""
+    attempt = await connection_pool.fetchrow(
+        "SELECT run_id, computed_at, status, error FROM learning_runs "
+        "ORDER BY computed_at DESC, run_id DESC LIMIT 1"
+    )
+    latest = await connection_pool.fetchrow(
+        "SELECT run_id, computed_at, status, report FROM learning_runs WHERE status <> 'FAILED' "
+        "ORDER BY computed_at DESC, run_id DESC LIMIT 1"
+    )
+    last_attempt = (
+        {
+            "run_id": attempt["run_id"],
+            "computed_at": attempt["computed_at"].isoformat(),
+            "status": attempt["status"],
+            "error": attempt["error"],
+        }
+        if attempt
+        else None
+    )
+    if latest is None:
+        return {"status": "NOT_COMPUTED", "last_attempt": last_attempt}
+    report = latest["report"]
+    stored = json.loads(report) if isinstance(report, str) else dict(report)
+    stored.pop("calibration", None)  # the current calibration is its own section
+    return {
+        **stored,
+        "run_id": latest["run_id"],
+        "status": latest["status"],
+        "computed_at": latest["computed_at"].isoformat(),
+        "last_attempt": last_attempt,
+    }
+
+
+async def _calibration(connection_pool: Any) -> list[dict[str, Any]]:
+    rows = await connection_pool.fetch(
+        "SELECT dimension, engine, group_key, window_weeks, n, effect_mean, effect_low, "
+        "effect_high, verdict, baseline_mean, multiplier, run_id, computed_at, method "
+        "FROM learning_calibration ORDER BY dimension, engine, group_key, window_weeks"
+    )
+    return [{**dict(row), "computed_at": row["computed_at"].isoformat()} for row in rows]
 
 
 async def advance_from_outcomes() -> dict[str, int]:
