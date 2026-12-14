@@ -118,7 +118,10 @@ What the numbers say, as measured:
   specialists' evidence while adding a fixed per-call cost (system prompt, schema, objective; the
   stable prefix that provider prompt caching serves, next section) and more judge and verifier
   calls and output. That trade needs production token counts (`inference_attempts`); this replay
-  has no model outputs. `ANALYSIS_PER_SITE_ENABLED=false` returns to the portfolio-level policy.
+  has no model outputs. It therefore ships **off** (`ANALYSIS_PER_SITE_ENABLED=false`, the
+  portfolio-level policy). Turn it on for a trial week and compare the week's
+  `inference_attempts` input and output tokens and cost against the week before; keep it only if
+  the cost per run fell.
 
 Limits: as above (no top-query history, technical and index evidence held constant, weekly page
 rows); every run that calls the models is counted as 5 calls (a role with none of its evidence

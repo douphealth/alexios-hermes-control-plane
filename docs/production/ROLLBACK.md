@@ -32,7 +32,8 @@ Workflow compatibility:
   histories from old code (tested with recorded histories in `tests/fixtures`).
 - Per-site analysis (`per-site-analysis-v1`) stores findings labelled `reused_from_run_id` and a
   `site_analysis` block in run results, which code from before it cannot read back when it reuses
-  such a run. To turn it off without a rollback set `ANALYSIS_PER_SITE_ENABLED=false`. Before
+  such a run. It is off by default; if it was turned on, turn it off without a rollback by setting
+  `ANALYSIS_PER_SITE_ENABLED=false`. Before
   rolling the image back past it, set `ANALYSIS_PER_SITE_ENABLED=false` and wait the larger of
   `ANALYSIS_REUSE_MAX_AGE_HOURS` and `ANALYSIS_MATERIALITY_MAX_AGE_HOURS` (72 h by default), or
   run the older image with both set to `0` for that long.

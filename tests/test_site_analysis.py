@@ -132,6 +132,8 @@ def no_keys(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_only_changed_sites_are_reanalysed_and_carried_findings_stay_grounded(
     database: asyncpg.Pool, no_keys: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("ANALYSIS_PER_SITE_ENABLED", "true")  # off by default
+    get_settings.cache_clear()
     # r1: nothing to compare with -> full analysis of both sites.
     first = _context(_summary(A, 1000, "v1"), _summary(B, 1000, "v1"))
     _, plan = await _analyse(

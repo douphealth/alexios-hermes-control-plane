@@ -41,7 +41,9 @@ class Settings(BaseSettings):
     analysis_materiality_max_age_hours: int = Field(default=72, ge=0, le=168)
     # Re-analyse only the sites whose own evidence changed materially and carry the other sites'
     # findings forward (services/site_analysis.py); needs materiality reuse (max age above 0).
-    analysis_per_site_enabled: bool = True
+    # Off by default: in the 72h replay it cut specialist context 43.5% but raised model calls
+    # 33% (docs/production/BENCHMARKS.md); enable once production token counts show a saving.
+    analysis_per_site_enabled: bool = False
     gsc_max_sites_per_run: int = Field(default=12, ge=1, le=50)
 
     telegram_bot_token: str | None = None
