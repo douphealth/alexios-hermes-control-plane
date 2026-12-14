@@ -1,6 +1,6 @@
 """Durable autonomous cadence on Temporal Schedules.
 
-The scheduler process no longer starts workflows itself. It reconciles two Temporal Schedules
+The scheduler process no longer starts workflows itself. It reconciles Temporal Schedules
 from configuration and Temporal fires them, so a scheduler restart or outage loses no cycle
 within the catch-up window and can never start one twice:
 
@@ -9,10 +9,14 @@ within the catch-up window and can never start one twice:
   which this version is deployed). Overlap policy SKIP: a cycle still running when the next one
   is due makes Temporal skip the new one.
 * ``autonomous-measurement``: OutcomeMeasurementWorkflow daily at AUTONOMOUS_MEASUREMENT_HOUR_UTC.
+* ``daily-digest``: DailyDigestWorkflow daily at DAILY_DIGEST_HOUR_UTC (read-only; one Telegram
+  message per UTC day per chat, deduplicated in digest_log).
 
 Workflow ids are ``<schedule id>-<scheduled time>`` (Temporal appends the time), so each fire is
-unique and auditable. Disabled automation, or a failed write-safety assertion, pauses both
-schedules (fail closed) with the reason in the schedule note; history is kept.
+unique and auditable. Disabled automation, or a failed write-safety assertion, pauses the growth
+and measurement schedules (fail closed) with the reason in the schedule note; history is kept.
+The digest schedule has its own gate: it stays paused unless DAILY_DIGEST_ENABLED=true and
+Telegram has a bot token and an allowlisted chat (services/digest.py, disabled_reason).
 """
 
 import asyncio
@@ -41,14 +45,22 @@ from temporalio.client import (
 from temporalio.service import RPCError, RPCStatusCode
 
 from alexios_hermes_control_plane.config import Settings, get_settings
+from alexios_hermes_control_plane.services import digest as daily_digest
 from alexios_hermes_control_plane.services import integration_probes, retention
 from alexios_hermes_control_plane.workflows.autonomous import AutonomousGrowthWorkflow
+from alexios_hermes_control_plane.workflows.digest import DailyDigestWorkflow
 from alexios_hermes_control_plane.workflows.measurement import OutcomeMeasurementWorkflow
 
 logger = logging.getLogger("ahcp.autonomous_scheduler")
 
 GROWTH_SCHEDULE_ID = "autonomous-growth"
 MEASUREMENT_SCHEDULE_ID = "autonomous-measurement"
+DIGEST_SCHEDULE_ID = "daily-digest"
+SCHEDULE_KINDS = {
+    GROWTH_SCHEDULE_ID: "growth",
+    MEASUREMENT_SCHEDULE_ID: "measurement",
+    DIGEST_SCHEDULE_ID: "digest",
+}
 RECONCILE_SECONDS = 300
 PURGE_SECONDS = 24 * 3600
 
@@ -58,6 +70,7 @@ class DesiredSchedule:
     schedule_id: str
     schedule: Schedule
     config_digest: str
+    paused_reason: str | None = None
 
 
 def _digest(material: dict[str, Any]) -> str:
@@ -88,13 +101,16 @@ def desired_schedules(settings: Settings) -> list[DesiredSchedule]:
         "max_mutations_per_site": settings.autonomous_max_mutations_per_site,
     }
     measurement_args = {"notification_chat_id": settings.autonomous_notification_chat_id}
-    plans: list[tuple[str, Any, dict[str, Any], ScheduleIntervalSpec, timedelta]] = [
+    # Recipients and content are resolved by the activity from the worker's settings at send time.
+    digest_args: dict[str, Any] = {}
+    plans: list[tuple[str, Any, dict[str, Any], ScheduleIntervalSpec, timedelta, str | None]] = [
         (
             GROWTH_SCHEDULE_ID,
             AutonomousGrowthWorkflow.run,
             growth_args,
             ScheduleIntervalSpec(every=timedelta(hours=hours)),
             timedelta(hours=max(1, hours // 2)),
+            reason,
         ),
         (
             MEASUREMENT_SCHEDULE_ID,
@@ -105,10 +121,22 @@ def desired_schedules(settings: Settings) -> list[DesiredSchedule]:
                 offset=timedelta(hours=settings.autonomous_measurement_hour_utc),
             ),
             timedelta(hours=12),
+            reason,
+        ),
+        (
+            DIGEST_SCHEDULE_ID,
+            DailyDigestWorkflow.run,
+            digest_args,
+            ScheduleIntervalSpec(
+                every=timedelta(days=1),
+                offset=timedelta(hours=settings.daily_digest_hour_utc),
+            ),
+            timedelta(hours=6),
+            daily_digest.disabled_reason(settings),
         ),
     ]
     out: list[DesiredSchedule] = []
-    for schedule_id, workflow, args, spec, catchup in plans:
+    for schedule_id, workflow, args, spec, catchup, paused in plans:
         digest = _digest(
             {
                 "schedule": schedule_id,
@@ -117,10 +145,10 @@ def desired_schedules(settings: Settings) -> list[DesiredSchedule]:
                 "offset": (spec.offset or timedelta()).total_seconds(),
                 "catchup": catchup.total_seconds(),
                 "task_queue": settings.temporal_task_queue,
-                "paused": reason,
+                "paused": paused,
             }
         )
-        note = f"config={digest}" + (f"; paused: {reason}" if reason else "")
+        note = f"config={digest}" + (f"; paused: {paused}" if paused else "")
         schedule = Schedule(
             action=ScheduleActionStartWorkflow(
                 workflow,
@@ -134,9 +162,9 @@ def desired_schedules(settings: Settings) -> list[DesiredSchedule]:
                 catchup_window=catchup,
                 pause_on_failure=False,
             ),
-            state=ScheduleState(note=note, paused=reason is not None),
+            state=ScheduleState(note=note, paused=paused is not None),
         )
-        out.append(DesiredSchedule(schedule_id, schedule, digest))
+        out.append(DesiredSchedule(schedule_id, schedule, digest, paused))
     return out
 
 
@@ -249,15 +277,14 @@ async def main() -> None:
         try:
             client = client or await _connect(settings)
             actions = await ensure_schedules(client, settings)
-            reason = pause_reason(settings) or "false"
+            paused = {d.schedule_id: d.paused_reason for d in desired_schedules(settings)}
             for schedule_id, action in actions.items():
-                kind = "growth" if schedule_id == GROWTH_SCHEDULE_ID else "measurement"
                 logger.info(
                     "autonomous %s schedule ensured schedule_id=%s action=%s paused=%s",
-                    kind,
+                    SCHEDULE_KINDS.get(schedule_id, schedule_id),
                     schedule_id,
                     action,
-                    reason,
+                    paused.get(schedule_id) or "false",
                 )
         except Exception:
             client = None  # reconnect on the next pass
