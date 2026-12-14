@@ -22,7 +22,6 @@ import csv
 import hashlib
 import io
 import json
-import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -31,18 +30,20 @@ from temporalio import activity
 
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.schemas.common import Evidence
+from alexios_hermes_control_plane.services import repo_files
 from alexios_hermes_control_plane.services.http import shared_client
 from alexios_hermes_control_plane.services.identity import site_key
+from alexios_hermes_control_plane.services.repo_files import ExportTooLarge
 
 RAW = "https://raw.githubusercontent.com/{repo}/main/data/{path}"
-MAX_BYTES = 2_000_000
+MAX_BYTES = repo_files.MAX_BYTES
 STALE_DAYS = 7
 MEAN_DAYS = 7
 WINDOW_DAYS = 28
 MIN_DAYS_FOR_COMPARISON = 20
 PAGE_ROWS = 15
 ISSUE_ROWS = 10
-CACHE_SECONDS = 600
+CACHE_SECONDS = repo_files.CACHE_SECONDS
 CONCURRENCY = 6
 GA4_FILES = ("meta.json", "daily.csv", "page_weekly.csv")
 BING_FILES = ("meta.json", "daily.csv", "crawl.csv", "crawl_issues.csv")
@@ -55,35 +56,22 @@ CRAWL_FIELDS = (
     "blocked_by_robots",
 )
 
-_cache: dict[str, tuple[float, int, bytes | None]] = {}
-
-
-class ExportTooLarge(ValueError):
-    pass
+_cache: repo_files.Cache = {}
 
 
 async def _fetch(
     client: httpx.AsyncClient, url: str, token: str | None
 ) -> tuple[int, bytes | None]:
     """(status, body) for one export file, bounded to MAX_BYTES; 404 means not exported."""
-    hit = _cache.get(url)
-    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
-        return hit[1], hit[2]
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    async with client.stream("GET", url, headers=headers) as response:
-        if response.status_code != 200:
-            result: tuple[int, bytes | None] = (response.status_code, None)
-        else:
-            chunks: list[bytes] = []
-            size = 0
-            async for chunk in response.aiter_bytes():
-                size += len(chunk)
-                if size > MAX_BYTES:
-                    raise ExportTooLarge(f"{url.rsplit('/data/', 1)[-1]} exceeds {MAX_BYTES} bytes")
-                chunks.append(chunk)
-            result = (200, b"".join(chunks))
-    _cache[url] = (time.monotonic(), *result)
-    return result
+    return await repo_files.fetch_bounded(
+        client,
+        url,
+        token,
+        cache=_cache,
+        max_bytes=MAX_BYTES,
+        cache_seconds=CACHE_SECONDS,
+        label=url.rsplit("/data/", 1)[-1],
+    )
 
 
 def _float(value: object) -> float | None:
