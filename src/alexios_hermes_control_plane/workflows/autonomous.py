@@ -46,6 +46,7 @@ with workflow.unsafe.imports_passed_through():
 
 _URL_COOLDOWN_DAYS = 7
 _WRITES_V2 = "write-reservations-v2"
+_CANDIDATE_MODE = "candidate-guard-mode"
 _READ_RETRY = RetryPolicy(maximum_attempts=3)
 _SETTLED = frozenset(
     {"APPLIED", "NOT_APPLIED", "NO_INTENT", "VALIDATED", "ROLLED_BACK", "RELEASED"}
@@ -234,11 +235,17 @@ class AutonomousGrowthWorkflow:
                         if site_mutations.get(site_id, 0) >= max_mutations_per_site:
                             break
                         mutation_payload = mutation.model_dump(mode="json")
+                        candidate_args: list[Any] = [mutation_payload, _URL_COOLDOWN_DAYS]
+                        # With the mode, the guard skips a production write the ownership
+                        # contract refuses before any baseline read or reservation.
+                        # patched(): running workflows replay as is.
+                        if workflow.patched(_CANDIDATE_MODE):
+                            candidate_args.append(requested_mode.value)
                         candidate_guard = cast(
                             dict[str, Any],
                             await workflow.execute_activity(
                                 mutation_candidate_eligible,
-                                args=[mutation_payload, _URL_COOLDOWN_DAYS],
+                                args=candidate_args,
                                 start_to_close_timeout=timedelta(seconds=30),
                                 retry_policy=retry,
                             ),

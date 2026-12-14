@@ -8,11 +8,13 @@ from temporalio.exceptions import ApplicationError
 
 TARGET = "https://gearuptofit.com/best-running-shoes/"
 CALLS: list[str] = []
+CANDIDATE_MODES: list[str | None] = []  # the mode each candidate-guard call received
 SCENARIO: dict[str, Any] = {}
 
 
 def reset(**scenario: Any) -> None:
     CALLS.clear()
+    CANDIDATE_MODES.clear()
     SCENARIO.clear()
     SCENARIO.update(scenario)
 
@@ -103,8 +105,14 @@ async def target_eligible(site_id: str, target: str, days: int) -> dict[str, Any
 
 
 @activity.defn(name="mutation_candidate_eligible")
-async def candidate_eligible(mutation: dict[str, Any], days: int) -> dict[str, Any]:
+async def candidate_eligible(
+    mutation: dict[str, Any], days: int, mode: str | None = None
+) -> dict[str, Any]:
     _record("mutation_candidate_eligible")
+    CANDIDATE_MODES.append(mode)
+    refusal = SCENARIO.get("candidate_refusal")
+    if refusal and mode == "PRODUCTION_APPROVED":
+        return {"eligible": False, "reason": refusal}
     return {"eligible": True}
 
 

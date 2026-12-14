@@ -116,6 +116,41 @@ def _public_dns() -> Iterator[None]:
         safe_http.set_resolver(safe_http.system_resolve)
 
 
+# SYNTHETIC ownership contract in the real file's shape, in which no engine owns `content`: the
+# write-path ownership check runs in every production-path test and lets Hermes's TITLE/CONTENT
+# writes through, so those tests keep exercising the other checks. The real contract gives
+# `content` to the AEO Engine; tests/test_write_ownership.py installs that shape and the failures.
+UNOWNED_CONTENT_CONTRACT = """\
+version: 3
+updated: "2026-12-13"
+engines:
+  index-engine:
+    repo: example/index-engine
+    owns: [url_inspection, canonical_redirect_index_recovery]
+  aeo:
+    repo: example/aeo-optimization
+    owns: [answerability, internal_links, seo_titles_descriptions]
+  ace:
+    repo: example/amazon-optimization
+    owns: [affiliate_links, product_boxes]
+writes:
+  faq_schema: answerability
+  internal_links: internal_links
+  seo_title: seo_titles_descriptions
+"""
+
+
+@pytest.fixture(autouse=True)
+def _ownership_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hermetic ownership: the contract is never read from GitHub in tests."""
+    from alexios_hermes_control_plane.services import ownership, write_ownership
+
+    async def load(settings: object) -> ownership.Ownership:
+        return ownership.parse_ownership(UNOWNED_CONTENT_CONTRACT)
+
+    monkeypatch.setattr(write_ownership, "load_contract", load)
+
+
 @pytest.fixture(autouse=True)
 def _fresh_breakers() -> Iterator[None]:
     """Circuit breakers are per process: no state leaks between tests."""
