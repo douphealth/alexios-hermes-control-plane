@@ -320,11 +320,47 @@ async def compute(
                 "assigned": len(units),
                 **causal.compare_holdouts(units, panels, edits),
             }
-    analysis = causal.analyse(edits, panels, links=links, not_treatment=flags, variants=variants)
+    return build_report(
+        edits=edits,
+        panels=panels,
+        links=links,
+        not_treatment=flags,
+        variants=variants,
+        holdouts=holdouts,
+        sites=sites,
+        since=since,
+        sources={
+            "edit_log": log.describe(),
+            "ownership_version": log.ownership_version,
+            "hermes_ledger": hermes_source,
+            "gsc_weekly": [asdict(read) for read in reads],
+        },
+        unreadable=[
+            s.path for s in log.sources if s.status == "failed" and s.path != OWNERSHIP_PATH
+        ],
+    )
+
+
+def build_report(
+    *,
+    edits: Sequence[EngineEdit],
+    panels: Mapping[str, causal.SitePanel],
+    links: Mapping[tuple[str, str], Sequence[causal.OpportunityLink]],
+    not_treatment: Mapping[str, str],
+    variants: Mapping[str, str],
+    holdouts: Mapping[str, Any],
+    sites: Sequence[str],
+    since: date,
+    sources: Mapping[str, Any],
+    unreadable: Sequence[str],
+) -> dict[str, Any]:
+    """The stored report from already-read inputs (pure apart from the timestamp)."""
+    analysis = causal.analyse(
+        edits, panels, links=links, not_treatment=not_treatment, variants=variants
+    )
     groups = causal.summarize(analysis.effects)
-    failed = [s.path for s in log.sources if s.status == "failed" and s.path != OWNERSHIP_PATH]
     return {
-        "status": "PARTIAL" if failed else "OK",
+        "status": "PARTIAL" if unreadable else "OK",
         "computed_at": datetime.now(UTC).isoformat(),
         "method": causal.METHOD,
         "method_id": METHOD_ID,
@@ -340,63 +376,66 @@ async def compute(
             "edit_log_since": since.isoformat(),
         },
         "sites": list(sites),
-        "unreadable_edit_sources": failed,
-        "sources": {
-            "edit_log": log.describe(),
-            "ownership_version": log.ownership_version,
-            "hermes_ledger": hermes_source,
-            "gsc_weekly": [asdict(read) for read in reads],
-        },
+        "unreadable_edit_sources": list(unreadable),
+        "sources": dict(sources),
         "coverage": analysis.coverage,
         "groups": groups,
-        "holdouts": holdouts,
+        "holdouts": dict(holdouts),
         "calibration": calibration_rows(groups),
     }
 
 
-async def persist(report: Mapping[str, Any]) -> int:
-    """Store a computed report; an OK report also replaces the calibration. Returns the run id."""
+async def persist(report: Mapping[str, Any], connection: asyncpg.Connection | None = None) -> int:
+    """Store a computed report; an OK report also replaces the calibration. Returns the run id.
+    Uses `connection` (in a savepoint) when given, else the process pool."""
+    if connection is not None:
+        async with connection.transaction():
+            return await _store(connection, report)
     connection_pool = await db.pool()
-    async with connection_pool.acquire() as connection, connection.transaction():
-        run_id = int(
-            await connection.fetchval(
-                "INSERT INTO learning_runs(method, status, report) VALUES($1, $2, $3::jsonb) "
-                "RETURNING run_id",
-                report["method"],
-                report["status"],
-                json.dumps(report, default=str),
-            )
+    async with connection_pool.acquire() as pooled, pooled.transaction():
+        return await _store(pooled, report)
+
+
+async def _store(connection: asyncpg.Connection, report: Mapping[str, Any]) -> int:
+    run_id = int(
+        await connection.fetchval(
+            "INSERT INTO learning_runs(method, status, report) VALUES($1, $2, $3::jsonb) "
+            "RETURNING run_id",
+            report["method"],
+            report["status"],
+            json.dumps(report, default=str),
         )
-        if report["status"] == "OK":
-            computed_at = await connection.fetchval(
-                "SELECT computed_at FROM learning_runs WHERE run_id = $1", run_id
-            )
-            await connection.execute("DELETE FROM learning_calibration")
-            await connection.executemany(
-                "INSERT INTO learning_calibration(dimension, engine, group_key, window_weeks, n, "
-                "effect_mean, effect_low, effect_high, verdict, baseline_mean, multiplier, run_id, "
-                "computed_at, method) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
-                [
-                    (
-                        row["dimension"],
-                        row["engine"],
-                        row["group_key"],
-                        row["window_weeks"],
-                        row["n"],
-                        row["effect_mean"],
-                        row["effect_low"],
-                        row["effect_high"],
-                        row["verdict"],
-                        row["baseline_mean"],
-                        row["multiplier"],
-                        run_id,
-                        computed_at,
-                        report.get("method_id") or METHOD_ID,
-                    )
-                    for row in report.get("calibration") or []
-                ],
-            )
-        await _prune(connection)
+    )
+    if report["status"] == "OK":
+        computed_at = await connection.fetchval(
+            "SELECT computed_at FROM learning_runs WHERE run_id = $1", run_id
+        )
+        await connection.execute("DELETE FROM learning_calibration")
+        await connection.executemany(
+            "INSERT INTO learning_calibration(dimension, engine, group_key, window_weeks, n, "
+            "effect_mean, effect_low, effect_high, verdict, baseline_mean, multiplier, run_id, "
+            "computed_at, method) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+            [
+                (
+                    row["dimension"],
+                    row["engine"],
+                    row["group_key"],
+                    row["window_weeks"],
+                    row["n"],
+                    row["effect_mean"],
+                    row["effect_low"],
+                    row["effect_high"],
+                    row["verdict"],
+                    row["baseline_mean"],
+                    row["multiplier"],
+                    run_id,
+                    computed_at,
+                    report.get("method_id") or METHOD_ID,
+                )
+                for row in report.get("calibration") or []
+            ],
+        )
+    await _prune(connection)
     return run_id
 
 

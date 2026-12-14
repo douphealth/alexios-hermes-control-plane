@@ -406,13 +406,60 @@
     return `${num(v.mean, 1)} [${num(v.low, 1)}, ${num(v.high, 1)}] (n=${v.n})`;
   }
 
+  const VERDICT_KIND = { IMPROVED: 'ok', WORSENED: 'bad', INCONCLUSIVE: 'neutral', INSUFFICIENT_DATA: 'neutral' };
+  // Difference-in-differences groups shown in the table, in this order (services/causal.py).
+  const DID_DIMENSIONS = {
+    engine_kind: 'Engine × kind',
+    engine_scope: 'Engine × ownership scope',
+    site: 'Site',
+    opportunity_code: 'Opportunity code',
+    hermes_variant: 'Hermes model / prompt',
+  };
+  const EXCLUSIONS = {
+    not_in_export: 'URL not in the Search Console export',
+    site_not_exported: 'site not exported',
+    pre_before_export_start: 'pre weeks before the export starts',
+    post_not_yet_observed: 'post weeks not observed yet',
+    weeks_missing: 'a week is missing',
+    overlapping_edit: 'another edit in the window',
+    no_controls: 'no matched control',
+    rolled_back: 'rolled back',
+    contaminated: 'held out but edited anyway',
+    unusable_url: 'unusable URL',
+  };
+
+  // A difference-in-differences interval: small weekly numbers need three decimals.
+  function effect(v) {
+    if (!v || v.verdict === 'INSUFFICIENT_DATA' || v.mean === null || v.mean === undefined) {
+      return missing(`n=${v ? v.n : 0}, too few to judge`);
+    }
+    const sign = (x) => `${Number(x) > 0 ? '+' : ''}${num(x, 3)}`;
+    return `${sign(v.mean)} [${sign(v.low)}, ${sign(v.high)}] (n=${v.n})`;
+  }
+
+  function count(value) {
+    return value === null || value === undefined ? missing('not reported') : String(value);
+  }
+
+  function verdictBadge(v) {
+    return v ? badge(v.verdict, VERDICT_KIND[v.verdict]) : missing('not computed');
+  }
+
+  function exclusions(excluded) {
+    const entries = Object.entries(excluded || {});
+    if (entries.length === 0) return 'none';
+    return entries.map(([reason, count]) => `${EXCLUSIONS[reason] || reason}: ${count}`).join('; ');
+  }
+
   function renderLearning() {
     const l = state.learning;
     if (!l) {
       fill('learning', h('p', { class: 'note' }, `Could not load learning: ${state.learningError || 'no response'}.`));
+      fill('did', h('p', { class: 'note' }, `Could not load learning: ${state.learningError || 'no response'}.`));
+      fill('calibration', h('p', { class: 'note' }, `Could not load learning: ${state.learningError || 'no response'}.`));
       return;
     }
-    const verdictKind = { IMPROVED: 'ok', WORSENED: 'bad', INCONCLUSIVE: 'neutral', INSUFFICIENT_DATA: 'neutral' };
+    const byModel = l.by_model_prompt || [];
     fill('learning',
       l.execution.length === 0 ? muted('No executed change is recorded yet.') : h('table', { class: 'rtable' },
         h('caption', null, 'Execution (did the change land and hold?)'),
@@ -422,13 +469,93 @@
       l.impact.length === 0
         ? muted(`Not measured yet: impact needs complete 7/14/28-day windows (at least ${l.min_n} per group for an interval).`)
         : h('table', { class: 'rtable' },
-          h('caption', null, 'Impact (clicks vs the same-length baseline, 90% interval)'),
+          h('caption', null, 'Pre/post impact (clicks vs the same-length baseline, no control, 90% interval)'),
           h('thead', null, h('tr', null, ['Group', 'Window', 'Click change', 'CTR change (pp)', 'Verdict'].map((c) => h('th', { scope: 'col' }, c)))),
           h('tbody', null, l.impact.map((i) => h('tr', null,
             rowHead('Group', `${i.dimension}: ${i.group}`), td('Window', `${i.window_days} d`),
             td('Click change', interval(i.click_change)), td('CTR change (pp)', interval(i.ctr_change_pp)),
-            td('Verdict', badge(i.click_change.verdict, verdictKind[i.click_change.verdict])))))),
+            td('Verdict', badge(i.click_change.verdict, VERDICT_KIND[i.click_change.verdict])))))),
+      byModel.length === 0 ? null : h('table', { class: 'rtable', 'data-table': 'by-model' },
+        h('caption', null, "Hermes' changes by model and prompt version (as the ledger records them)"),
+        h('thead', null, h('tr', null, ['Model', 'Prompt version', 'Changes', 'Validated', 'Rolled back', 'Click change, 28 d (pre/post)'].map((c) => h('th', { scope: 'col' }, c)))),
+        h('tbody', null, byModel.map((m) => h('tr', null, rowHead('Model', m.model), td('Prompt version', m.prompt_version),
+          td('Changes', String(m.mutations)), td('Validated', String(m.validated)), td('Rolled back', String(m.rolled_back)),
+          td('Click change, 28 d (pre/post)', interval(m.click_change_28d)))))),
       h('p', { class: 'note' }, `Method: ${l.method}.`));
+    renderDid(l.did);
+    renderCalibration(l.calibration || [], l.min_n);
+  }
+
+  function renderDid(did) {
+    if (!did || did.status === 'NOT_COMPUTED') {
+      const last = did && did.last_attempt;
+      fill('did', muted('Not computed yet: the scheduler computes it once a day (ahcp-learning-refresh runs it now).'),
+        last ? h('p', { class: 'note' }, `Last attempt ${fmtTime(last.computed_at)}: ${last.status}${last.error ? ` (${last.error})` : ''}.`) : null);
+      return;
+    }
+    const cov = did.coverage || {};
+    const last = did.last_attempt;
+    const groups = (did.groups || []).filter((g) => g.dimension in DID_DIMENSIONS);
+    const order = Object.keys(DID_DIMENSIONS);
+    groups.sort((a, b) => order.indexOf(a.dimension) - order.indexOf(b.dimension));
+    const holdouts = did.holdouts || {};
+    fill('did',
+      h('p', null, badge(did.status, did.status === 'OK' ? 'ok' : 'warn'), ` Computed ${fmtTime(did.computed_at)} · run ${did.run_id}`),
+      did.status === 'PARTIAL'
+        ? h('p', { class: 'note' }, `An edit log could not be read (${(did.unreadable_edit_sources || []).join(', ') || 'see sources'}): controls could not be verified as unedited, so the calibration was left as it was.`)
+        : null,
+      last && last.run_id !== did.run_id
+        ? h('p', { class: 'note' }, `Latest attempt ${fmtTime(last.computed_at)}: ${last.status}${last.error ? ` (${last.error})` : ''}.`)
+        : null,
+      dl([
+        ['Edit records read', count(cov.edit_records)],
+        ['Distinct edits', count(cov.edits)],
+        ['Unusable URL', count(cov.unusable_url)],
+        ...(cov.engines || []).map((e) => [`Engine ${e.engine}`, `${e.edit_records} records, ${e.edits} edits, ${e.first_day} to ${e.last_day}`]),
+        ...(cov.windows || []).map((w) => [`${w.window_weeks}-week window`, `${w.analysable} analysable · excluded: ${exclusions(w.excluded)}`]),
+      ]),
+      groups.length === 0
+        ? muted('No edit could be analysed yet (see the exclusions above).')
+        : h('table', { class: 'rtable', 'data-table': 'did' },
+          h('caption', null, 'Effect per week vs matched unedited pages (difference-in-differences, 90% interval)'),
+          h('thead', null, h('tr', null, ['Group', 'Window', 'Baseline clicks/wk', 'Clicks/wk', 'Impressions/wk', 'CTR (pp)', 'Verdict (clicks)'].map((c) => h('th', { scope: 'col' }, c)))),
+          h('tbody', null, groups.map((g) => h('tr', { 'data-dimension': g.dimension },
+            rowHead('Group', `${DID_DIMENSIONS[g.dimension]}: ${g.engine && g.dimension !== 'hermes_variant' ? `${g.engine} · ` : ''}${g.group}`),
+            td('Window', `${g.window_weeks} wk`),
+            td('Baseline clicks/wk', num(g.baseline_clicks_per_week, 3)),
+            td('Clicks/wk', effect(g.clicks_per_week)),
+            td('Impressions/wk', effect(g.impressions_per_week)),
+            td('CTR (pp)', effect(g.ctr_pp)),
+            td('Verdict (clicks)', verdictBadge(g.clicks_per_week)))))),
+      holdouts.status === 'COMPUTED'
+        ? h('table', { class: 'rtable', 'data-table': 'holdouts' },
+          h('caption', null, `Held out vs dispatched opportunities (anchor: ${holdouts.anchor})`),
+          h('thead', null, h('tr', null, ['Window', 'Held out', 'Dispatched (edited)', 'Contaminated (excluded)', 'Click difference/wk'].map((c) => h('th', { scope: 'col' }, c)))),
+          h('tbody', null, (holdouts.windows || []).map((w) => h('tr', null,
+            rowHead('Window', `${w.window_weeks} wk`), td('Held out', String(w.holdout)),
+            td('Dispatched (edited)', `${w.dispatched} (${w.dispatched_edited})`), td('Contaminated (excluded)', String(w.contaminated)),
+            td('Click difference/wk', effect(w.clicks_per_week))))))
+        : h('p', { class: 'note', 'data-holdouts': holdouts.status || 'none' }, `Holdouts: ${holdouts.note || 'not reported'}.`),
+      h('p', { class: 'note' }, `Method: ${did.method}`));
+  }
+
+  function renderCalibration(rows, minN) {
+    if (rows.length === 0) {
+      fill('calibration', muted('No calibration stored yet: pathway priorities use their priors.'));
+      return;
+    }
+    fill('calibration',
+      h('table', { class: 'rtable', 'data-table': 'calibration' },
+        h('caption', null, 'Calibration (clicks/week effect; multiplier applied to pathway priorities)'),
+        h('thead', null, h('tr', null, ['Scope', 'Window', 'n', 'Effect clicks/wk', 'Baseline clicks/wk', 'Multiplier'].map((c) => h('th', { scope: 'col' }, c)))),
+        h('tbody', null, rows.map((r) => h('tr', null,
+          rowHead('Scope', r.dimension === 'engine_kind' ? `${r.engine} · ${r.group_key}` : `code ${r.group_key}`),
+          td('Window', `${r.window_weeks} wk`),
+          td('n', String(r.n)),
+          td('Effect clicks/wk', effect({ n: r.n, verdict: r.verdict, mean: r.effect_mean, low: r.effect_low, high: r.effect_high })),
+          td('Baseline clicks/wk', r.baseline_mean === null ? missing('not reported') : num(r.baseline_mean, 3)),
+          td('Multiplier', r.multiplier === null ? missing('prior stands') : `×${num(r.multiplier, 3)}`))))),
+      h('p', { class: 'note' }, `Computed ${fmtTime(rows[0].computed_at)}. ${rows[0].method}. A multiplier needs at least ${minN} edits; without one the prior priority stands. Opportunity-code rows adjust GROWTH and RECOVERY priorities (never MONETIZATION).`));
   }
 
   // ---- Shared action forms ---------------------------------------------------------------

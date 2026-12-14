@@ -296,7 +296,15 @@ async function run(viewport) {
       await contains(page, `${title} [data-window="28"]`, 'Not measured yet.');
       await contains(page, '#windows article[data-mutation="am-fx-content"] [data-window="7"]', 'NO_PAGE_DATA');
       await contains(page, '#inference', 'Calls made', '3', 'Calls refused');
-      await contains(page, '#learning', 'Execution (did the change land and hold?)', 'Method:', 'no matched control');
+      await contains(page, '#learning', 'Execution (did the change land and hold?)', 'Method:', 'nothing is controlled for',
+        "Hermes' changes by model and prompt version", 'fixture-model', 'not recorded');
+      // Matched-control results and calibration, as computed by the seed from its fixture panel.
+      await contains(page, '#did', 'OK', 'Edit records read', '14', 'another edit in the window: 2',
+        'URL not in the Search Console export: 1', 'Engine × kind: ace · box_added', '+5.5 [+3.961, +7.039] (n=6)',
+        'Engine × kind: aeo · faq_schema', '0 [-1.508, +1.508] (n=5)', 'Opportunity code: LOW_CTR',
+        'holdouts not available', 'Not controlled for', 'the data is weekly');
+      await contains(page, '#calibration', 'ace · box_added', '×1.063', 'code LOW_CTR', '×1.05', 'aeo · faq_schema',
+        'did-matched-controls/v1', 'prior priority stands');
       await contains(page, '#runs', '[fixture] Audit revenue pages', 'No interventions recorded.');
       await page.locator('#runs button:has-text("Show run record")').first().click();
       await contains(page, '#runs', 'READ_ONLY', 'DONE');
