@@ -101,7 +101,21 @@ async def test_report_separates_execution_from_impact(database: None) -> None:
         await _mutation(connection, "m-rb", "https://x.test/rb/", rolled_back=True)
         await _measure(connection, "m-rb", 28, -50)
     result = await learning.report()
-    assert "no matched control" in result["method"]
+    # The pre/post estimate controls for nothing, and the method says so; the matched-control
+    # estimate is a separate section.
+    assert "nothing is controlled for" in result["method"]
+    assert "Difference-in-differences" in result["method"]
+    assert result["did"]["status"] == "NOT_COMPUTED"
+    assert result["by_model_prompt"] == [
+        {
+            "model": "not recorded",
+            "prompt_version": "not recorded",
+            "mutations": 6,
+            "validated": 5,
+            "rolled_back": 1,
+            "click_change_28d": learning.interval([8, 10, 12, 9, 11]),
+        }
+    ]
     assert result["execution"] == [
         {
             "mutation_type": "TITLE",

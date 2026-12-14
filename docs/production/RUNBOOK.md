@@ -144,9 +144,67 @@ send again on purpose, delete that day's row first. To turn it off, set
 `DAILY_DIGEST_ENABLED=false` and `up -d scheduler`: the schedule is paused, its history kept.
 
 Learning (`GET /v1/learning`, console "Results & Learning"): execution (did the change land and
-hold?) is reported apart from impact. Impact uses before/after windows of 7/14/28 days with 90%
-Student-t intervals and needs at least 5 measurements per group; there is no matched control or
-holdout yet, so a verdict is an association, not a causal estimate.
+hold?) is reported apart from impact; how to read the rest is in "Reading the learning report"
+below.
+
+### Reading the learning report
+
+`GET /v1/learning` returns cached rows only (nothing is recomputed per request):
+
+| Section | What it is | Controlled for |
+|---|---|---|
+| `execution` | Hermes' writes by type and site: validated, rolled back | n/a |
+| `impact` | Pre/post on the URL Hermes changed: 7/14/28 days vs the same-length window before (daily GSC) | nothing: site-wide trends, seasonality and core updates are inside the number |
+| `by_model_prompt` | Hermes' writes by implementer model and analysis prompt version ("not recorded" where the ledger has none), with the 28-day pre/post click change | nothing (as `impact`) |
+| `did` | Latest matched-control difference-in-differences run (services/causal.py) over every engine's edits | level differences between pages; shocks shared with matched same-site pages |
+| `calibration` | Per engine x kind and per opportunity code: n, clicks/week effect, interval, multiplier | as `did` |
+
+How `did` is computed (the full text is `did.method`): weekly Search Console page data from ACE's
+export (`data/gsc/<site>/page_weekly.csv`; the data is weekly, so the edit's own week is dropped
+and every window is in whole Monday-start weeks). One edit is engine + site + canonical URL + kind
++ day. Pre = the 4 complete weeks before the edit week; post = the 1, 2 or 4 complete weeks after
+it, each judged on its own. An edit is analysed only with a clean window (no other edit by any
+engine on the URL from pre start to post end) and at least one control: up to 5 same-site pages
+that no engine edited in that window, nearest on log baseline clicks and impressions (each within
+0.7, about 2x) and in the same position bucket. Effect = (treated post - pre) - mean(controls
+post - pre) per week, for clicks, impressions, CTR (pp) and position (negative = up).
+
+Reading a row:
+- `n` is the number of analysed edits; fewer than 5 is `INSUFFICIENT_DATA` and shows no number.
+- `[low, high]` is a 90% Student-t interval; `IMPROVED`/`WORSENED` only when it excludes zero.
+  Intervals assume independent edits; controls are reused across edits, so they may be too narrow.
+- `baseline_clicks_per_week` is the treated pages' pre level: an effect of +0.01 on a baseline of
+  0.02 is not a business result.
+- `did.coverage` says how many edits were found and, per window, how many were analysable and why
+  the rest were excluded (`not_in_export`: the URL never had an impression in the export, or is a
+  URL variant; `post_not_yet_observed`: wait; `overlapping_edit`; `no_controls`;
+  `pre_before_export_start`; `weeks_missing`: a week with no export rows is missing, never zero;
+  `rolled_back`: a Hermes change that was undone only makes its page ineligible as a control).
+- `did.status` PARTIAL: an engine's edit log could not be read, so a "control" may have been
+  edited unseen; the calibration was left as it was. `last_attempt` shows a later failure.
+- `did.holdouts`: held-out vs dispatched opportunities by assignment, contaminated holdouts (edited
+  anyway) excluded and counted. "holdouts not available" until migration 014 adds
+  `opportunities.holdout`.
+
+Not controlled for: which pages the engines chose to edit (observational: selection on an expected
+change is possible), shocks specific to the edited page, edits the logs do not show (before an
+engine's first published record, e.g. ACE's ledger starts 2026-11-26, or made by people) and
+spill-over between pages. Treat a verdict as an association with a control, not proof.
+
+Calibration of pathway priorities: per opportunity code, the longest window with a multiplier;
+multiplier = 1 + effect/baseline, shrunk toward 1 by n/(n+20), bounded 0.5-2.0, only with n >= 5
+and a baseline of at least 1 click/week; otherwise the prior stands. Detection records it in each
+opportunity's `observed.calibration` (with `prior_priority`, `applied` and the reason when not
+applied); MONETIZATION is never adjusted (its outcome is Amazon clicks).
+
+Schedule: the scheduler checks hourly and computes when the last OK run is 20 hours old (a failed
+or PARTIAL run is retried after an hour), as a background task bounded to 10 minutes. By hand:
+
+```bash
+docker compose run --rm scheduler ahcp-learning-refresh             # compute and store now
+docker compose run --rm scheduler ahcp-learning-refresh --dry-run   # live sources, print, store nothing
+docker compose logs --since 25h scheduler | grep 'learning refresh'
+```
 
 ## 5. Controls (scope `controls:write`)
 
@@ -215,6 +273,7 @@ timeout. Activities still running at the deadline are cancelled and retried by t
 | No daily digest | `docker compose logs scheduler \| grep 'digest schedule ensured'` shows the pause reason; `digest_log` shows `UNKNOWN`/`SENDING` rows (not re-sent that day); `docker compose logs worker \| grep digest` |
 | Integration FAILED/DEGRADED on the console | `docker compose run --rm scheduler ahcp-probe-integrations`; the error names the HTTP status, never the credential |
 | Credential exposed (in a repo, log or chat) | Revoke it at the provider first (WordPress: Users → Profile → Application Passwords → Revoke), issue a new one, put it in `.env.worker` (never `.env`), `docker compose up -d worker scheduler`, run the probe; then remove the copy from the source and ask the repository owner about a history purge |
+| Learning `did` NOT_COMPUTED or `last_attempt` FAILED | `docker compose logs scheduler \| grep 'learning refresh'`; `ahcp-learning-refresh --dry-run` shows which source fails; the previous calibration stays in force |
 | `temporal` unhealthy | `docker compose logs temporal-schema temporal`; 503 from the healthcheck means PostgreSQL is unreachable |
 
 ## 8. Temporal cutover (SQLite → PostgreSQL)

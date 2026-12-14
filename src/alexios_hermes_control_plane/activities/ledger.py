@@ -8,6 +8,7 @@ from alexios_hermes_control_plane.config import Settings, get_settings
 from alexios_hermes_control_plane.models.registry import ModelRegistry
 from alexios_hermes_control_plane.prompts import PROMPT_VERSION
 from alexios_hermes_control_plane.services import (
+    calibration,
     inference,
     learning,
     opportunities,
@@ -241,13 +242,18 @@ async def _record_opportunities(evidence: list[dict[str, Any]]) -> dict[str, Any
     Detection never blocks the analysis: a failure is reported in the result and logged.
     """
     try:
-        detected, covered = pathways.detect(evidence)
+        # Stored matched-control calibration (services/calibration.py); None: priors alone.
+        calibrated = await calibration.load_for_pathways()
+        detected, covered = pathways.detect(evidence, calibrated)
         counts: dict[str, Any] = await opportunities.record_detected(detected, covered)
         counts["lifecycle"] = await learning.advance_from_outcomes()
     except Exception as exc:  # noqa: BLE001 - detection is advisory to this run
         activity.logger.warning("opportunity detection failed: %s", type(exc).__name__)
         return {"error": type(exc).__name__}
     counts["detected"] = len(detected)
+    counts["calibrated"] = sum(
+        1 for item in detected if (item["observed"].get("calibration") or {}).get("applied")
+    )
     return counts
 
 

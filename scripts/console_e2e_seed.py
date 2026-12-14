@@ -21,6 +21,8 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg  # type: ignore[import-untyped]
 
 from alexios_hermes_control_plane import db
+from alexios_hermes_control_plane.services import calibration, causal
+from alexios_hermes_control_plane.services.engine_logs import EngineEdit
 
 ROOT = Path(__file__).resolve().parents[1]
 SHOES = "shoes.fixture.example"
@@ -462,6 +464,107 @@ async def _seed(connection: asyncpg.Connection) -> None:
             json.dumps({"interventions": [{"title": t} for t in titles]}),
             offset + 2,
         )
+    # The implementer model behind the fixture mutations (two days ago: not in today's counters).
+    await connection.execute(
+        "INSERT INTO inference_attempts(attempt_id, run_id, role, tier, provider, model, "
+        "fingerprint, state, created_at, finished_at) VALUES($1, 'wf-fixture', 'implementer', "
+        "'fixture-tier', 'fixture-provider', 'fixture-model', $2, 'SUCCEEDED', "
+        "now() - interval '2 days', now() - interval '2 days')",
+        uuid.uuid4(),
+        _sha("attempt:implementer"),
+    )
+    await _learning(connection)
+
+
+# Learning fixture: a weekly Search Console panel and engine edits on the fixture sites, run
+# through the real computation (calibration.build_report -> services/causal.py) and stored with
+# calibration.persist, so every figure the console shows was computed, none typed in.
+LEARNING_WEEKS = [date(2026, 9, 7) + timedelta(weeks=k) for k in range(12)]  # Mondays
+LEARNING_EDIT_DAY = LEARNING_WEEKS[5] + timedelta(days=2)
+
+
+def _weekly(rows: dict[str, list[tuple[float, float, float]]]) -> bytes:
+    """page_weekly.csv for one site: rows[page] = (clicks, impressions, position) per week."""
+    lines = ["page,week_start,clicks,impressions,position"]
+    for page, weeks in sorted(rows.items()):
+        for week, (clicks, impressions, position) in zip(LEARNING_WEEKS, weeks, strict=True):
+            lines.append(f"{page},{week.isoformat()},{clicks},{impressions},{position}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _path(before: tuple[float, float, float], after: tuple[float, float, float]) -> list[Any]:
+    return [before] * 6 + [after] * 6  # weeks 0-5 (edit week 5), then 6-11
+
+
+async def _learning(connection: asyncpg.Connection) -> None:
+    shoes: dict[str, list[tuple[float, float, float]]] = {}
+    garden: dict[str, list[tuple[float, float, float]]] = {}
+    edits: list[EngineEdit] = []
+
+    def edit(engine: str, site: str, page: str, kind: str, on: date) -> None:
+        edits.append(EngineEdit(engine, site, page, kind, None, on, f"[fixture] {engine}:{page}"))
+
+    for i in range(6):  # ACE adds a product box to six reviews
+        page = f"https://{SHOES}/fx-review-{i}/"
+        shoes[page] = _path((20, 400, 6.0), (26 + i, 520 + 10 * i, 5.6))
+        edit("ace", SHOES, page, "box_added", LEARNING_EDIT_DAY)
+    for j in range(7):  # unedited guides: the shared shock is +3 clicks, +60 impressions a week
+        shoes[f"https://{SHOES}/fx-guide-{j}/"] = _path(
+            (18 + j % 3, 380 + 10 * (j % 3), 6.5), (21 + j % 3, 440 + 10 * (j % 3), 6.4)
+        )
+    shoes[f"https://{SHOES}/fx-overlap/"] = _path((15, 300, 7.0), (19, 360, 7.0))
+    edit("ace", SHOES, f"https://{SHOES}/fx-overlap/", "box_added", LEARNING_EDIT_DAY)
+    edit(
+        "aeo", SHOES, f"https://{SHOES}/fx-overlap/", "faq_schema", LEARNING_EDIT_DAY + timedelta(7)
+    )
+    edit("ace", SHOES, f"https://{SHOES}/fx-unseen/", "box_added", LEARNING_EDIT_DAY)
+    for i in range(5):  # the AEO Engine adds FAQ markup to five garden pages
+        page = f"https://{GARDEN}/fx-bed-{i}/"
+        garden[page] = _path((8, 300, 12.0), (9 + (i - 2), 320, 12.0))
+        edit("aeo", GARDEN, page, "faq_schema", LEARNING_EDIT_DAY)
+    for j in range(6):
+        garden[f"https://{GARDEN}/fx-path-{j}/"] = _path(
+            (8 + j % 2, 290 + 5 * j, 13.0), (9 + j % 2, 310 + 5 * j, 13.0)
+        )
+    end = LEARNING_WEEKS[-1] + timedelta(days=6)
+    panels = {
+        SHOES: causal.parse_page_weekly(SHOES, _weekly(shoes), end),
+        GARDEN: causal.parse_page_weekly(GARDEN, _weekly(garden), end),
+    }
+    links = {
+        (SHOES, f"{SHOES}/fx-review-{i}/"): [
+            causal.OpportunityLink("LOW_CTR", LEARNING_WEEKS[3], LEARNING_WEEKS[5])
+        ]
+        for i in range(5)
+    }
+    report = calibration.build_report(
+        edits=edits,
+        panels=panels,
+        links=links,
+        not_treatment={},
+        variants={},
+        holdouts={"status": "NOT_AVAILABLE", "note": calibration.HOLDOUTS_NOT_AVAILABLE},
+        sites=[GARDEN, SHOES],
+        since=LEARNING_WEEKS[0],
+        sources={
+            "edit_log": [
+                {
+                    "engine": "fixture",
+                    "path": "[fixture] seeded edits",
+                    "status": "read",
+                    "edits": len(edits),
+                    "detail": "",
+                }
+            ],
+            "hermes_ledger": {"status": "not_read", "detail": "[fixture] not part of this panel"},
+            "gsc_weekly": [
+                {"site": site, "status": "read", "pages": len(panel.pages)}
+                for site, panel in sorted(panels.items())
+            ],
+        },
+        unreadable=[],
+    )
+    await calibration.persist(report, connection)
 
 
 async def main(dsn: str) -> None:

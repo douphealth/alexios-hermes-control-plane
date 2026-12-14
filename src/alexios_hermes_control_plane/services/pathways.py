@@ -34,12 +34,20 @@ later step can route it to the owning engine; `scope` is also kept in `observed`
                           top rows; scope from the row's handler or source.
 Their PRIORS rows are priors like the others, set conservatively: AI-assistant session counts are
 small, and the AEO Engine's values are its own estimates (its confidence adds uncertainty).
+
+Calibration (optional, services/calibration.py): when detect() is given the stored calibration of
+an opportunity code, each opportunity of that code gets `observed.calibration` (n, window, the
+matched-control clicks/week effect with its 90% interval, baseline, multiplier, prior priority,
+whether it was applied and why not). It is applied (priority = prior priority * multiplier,
+multiplier within CALIBRATION_BOUNDS) only when the calibration has a multiplier, i.e. at least
+learning.MIN_N analysed edits, and never to MONETIZATION, whose outcome (Amazon clicks) the
+calibration does not measure. Without calibration nothing changes: no field, the prior priority.
 """
 
 import hashlib
 import math
 import statistics
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from alexios_hermes_control_plane.services.identity import site_key
@@ -62,6 +70,7 @@ ENGINE_ACTION_UNITS = {
 }
 CONFIDENCE_UNCERTAINTY = {"high": 0.0, "medium": 0.1, "low": 0.2}
 STALL_CHECKPOINTS = (14, 28)
+CALIBRATION_BOUNDS = (0.5, 2.0)
 
 # code: (pathway, uncertainty, risk, reversibility, time_to_signal_days, cost, title)
 PRIORS: dict[str, tuple[str, float, float, float, int, float, str]] = {
@@ -748,6 +757,35 @@ def _engine_actions(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
     return _top(found)
 
 
+def _calibrated(opportunity: dict[str, Any], entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The opportunity with `observed.calibration` and, when it applies, the calibrated priority."""
+    prior = opportunity["priority"]
+    multiplier = _num(entry.get("multiplier"))
+    reason = entry.get("reason")
+    if opportunity["pathway"] == MONETIZATION:
+        multiplier, reason = None, "not applied: calibration measures organic clicks, not Amazon"
+    elif multiplier is None:
+        reason = reason or "no multiplier: prior stands"
+    else:
+        low, high = CALIBRATION_BOUNDS
+        multiplier = min(high, max(low, multiplier))
+    opportunity["observed"]["calibration"] = {
+        "n": entry.get("n"),
+        "window_weeks": entry.get("window_weeks"),
+        "effect_clicks_per_week": entry.get("effect_clicks_per_week"),
+        "baseline_clicks_per_week": entry.get("baseline_clicks_per_week"),
+        "multiplier": multiplier,
+        "applied": multiplier is not None,
+        "reason": None if multiplier is not None else reason,
+        "prior_priority": prior,
+        "computed_at": entry.get("computed_at"),
+        "method": entry.get("method"),
+    }
+    if multiplier is not None:
+        opportunity["priority"] = round(prior * multiplier, 3)
+    return opportunity
+
+
 def _judged(kind: str, item: dict[str, Any], code: str) -> bool:
     """Whether this run's evidence could judge (site, code): an AEO Engine block that reports its
     own data missing or held covers nothing, so an open opportunity is not closed by it."""
@@ -759,8 +797,12 @@ def _judged(kind: str, item: dict[str, Any], code: str) -> bool:
     return True
 
 
-def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
-    """(opportunities, covered (site, code) pairs) from one run's evidence."""
+def detect(
+    evidence: list[dict[str, Any]],
+    calibration: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
+    """(opportunities, covered (site, code) pairs) from one run's evidence; `calibration` (by
+    opportunity code, services/calibration.load_for_pathways) adjusts priorities as above."""
     by_site: dict[str, dict[str, dict[str, Any]]] = {}
     for item in evidence:
         if not isinstance(item, dict) or not item.get("site_id") or not item.get("kind"):
@@ -810,4 +852,9 @@ def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tu
         if "engine_actions" in kinds:
             found += _engine_actions(site, kinds["engine_actions"])
     unique = {item["opportunity_id"]: item for item in found}
+    if calibration:
+        for item in unique.values():
+            entry = calibration.get(item["code"])
+            if entry is not None:
+                _calibrated(item, entry)
     return sorted(unique.values(), key=lambda o: (-o["priority"], o["opportunity_id"])), covered

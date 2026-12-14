@@ -17,6 +17,12 @@ unique and auditable. Disabled automation, or a failed write-safety assertion, p
 and measurement schedules (fail closed) with the reason in the schedule note; history is kept.
 The digest schedule has its own gate: it stays paused unless DAILY_DIGEST_ENABLED=true and
 Telegram has a bot token and an allowlisted chat (services/digest.py, disabled_reason).
+
+Besides the schedules, this process runs read-only housekeeping on its own clock: integration
+probes (every 30 minutes), retention (daily) and the learning computation (services/calibration:
+checked hourly, computed when the last OK run is 20 hours old). Learning runs as a background
+task bounded by calibration.TIMEOUT_SECONDS, so it never holds up schedule reconciliation, and it
+needs no Temporal workflow (none is changed).
 """
 
 import asyncio
@@ -45,8 +51,8 @@ from temporalio.client import (
 from temporalio.service import RPCError, RPCStatusCode
 
 from alexios_hermes_control_plane.config import Settings, get_settings
+from alexios_hermes_control_plane.services import calibration, integration_probes, retention
 from alexios_hermes_control_plane.services import digest as daily_digest
-from alexios_hermes_control_plane.services import integration_probes, retention
 from alexios_hermes_control_plane.workflows.autonomous import AutonomousGrowthWorkflow
 from alexios_hermes_control_plane.workflows.digest import DailyDigestWorkflow
 from alexios_hermes_control_plane.workflows.measurement import OutcomeMeasurementWorkflow
@@ -245,6 +251,25 @@ async def run_cycle() -> tuple[str | None, str | None]:
     return GROWTH_SCHEDULE_ID, MEASUREMENT_SCHEDULE_ID
 
 
+async def learning_pass(
+    settings: Settings, task: "asyncio.Task[Any] | None", last_check: float
+) -> tuple["asyncio.Task[Any] | None", float]:
+    """Collect a finished learning task (logged) and start the next check when one is due."""
+    if task is not None:
+        if not task.done():
+            return task, last_check
+        if task.cancelled():
+            logger.warning("learning refresh cancelled")
+        elif task.exception() is not None:
+            logger.error("learning refresh failed: %s", type(task.exception()).__name__)
+        elif task.result() is not None:
+            logger.info("learning refresh %s", task.result())
+        task = None
+    if time.monotonic() - last_check < calibration.CHECK_SECONDS and last_check > 0:
+        return None, last_check
+    return asyncio.create_task(calibration.refresh_if_due(settings)), time.monotonic()
+
+
 async def main() -> None:
     settings = get_settings()
     logging.basicConfig(level=settings.log_level.upper())
@@ -257,7 +282,10 @@ async def main() -> None:
     client: Client | None = None
     last_purge = 0.0
     last_probe = 0.0
+    learning_task: asyncio.Task[Any] | None = None
+    last_learning = 0.0
     while True:
+        learning_task, last_learning = await learning_pass(settings, learning_task, last_learning)
         if time.monotonic() - last_probe > integration_probes.PROBE_SECONDS:
             try:
                 results = await integration_probes.run_all(settings)

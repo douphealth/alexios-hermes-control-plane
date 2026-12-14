@@ -34,6 +34,8 @@ _TABLES = (
     "opportunities",
     "opportunity_events",
     "digest_log",
+    "learning_runs",
+    "learning_calibration",
 )
 
 

@@ -426,8 +426,11 @@ async def get_system_status(principal: Principal = RUNS_READ) -> dict[str, Any]:
 
 @app.get("/v1/learning")
 async def get_learning(principal: Principal = RUNS_READ) -> dict[str, Any]:
-    """Execution success and measured impact by intervention, site and opportunity code, with
-    90% intervals and the method's limits (no matched control yet)."""
+    """Execution success, uncontrolled pre/post impact (by intervention, site, opportunity code,
+    model and prompt version), the latest stored matched-control difference-in-differences run
+    (by engine x kind, scope, site, opportunity code; coverage; holdouts) and the calibration,
+    each with 90% intervals, n and the method's limits. Cached rows only: nothing is recomputed
+    per request (services/calibration.py computes daily)."""
     return await learning.report()
 
 

@@ -64,7 +64,9 @@ rollback does not need a schema rollback. Recent additions: `009_inference_gatew
 attempts, cache, budgets), `010_health_and_opportunities` (integration health, opportunities and
 their events), `011_console_sessions` (console sessions; dropping its rows only signs everyone out),
 `012_inference_cached_tokens` (`cache_write_tokens` on inference attempts; older code leaves it
-NULL). There are no down migrations. Never edit an applied
+NULL), `013_digest_log` (one row per daily digest), `015_learning_calibration` (cached learning
+runs and the calibration of pathway priorities, see below). There are no down migrations. Never
+edit an applied
 migration (`ahcp-migrate` refuses to run). To undo data, restore a dump:
 
 ```bash
@@ -74,6 +76,26 @@ docker compose exec -T postgres createdb -U postgres hermes_control_plane
 docker compose exec -T postgres pg_restore -U postgres -d hermes_control_plane < ahcp-<date>.dump
 docker compose --env-file .env run --rm migrate      # brings the restored schema to the image
 docker compose --env-file .env up -d api worker scheduler
+```
+
+Migration 015 (`learning_runs`, `learning_calibration`) is safe to leave in place under an older
+image: nothing older reads it. To stop calibration from changing priorities without a deploy,
+empty the calibration (detection then uses the priors alone; the next daily run refills it, so
+also roll back the image if it must stay off):
+
+```bash
+docker compose exec -T postgres psql -U postgres hermes_control_plane \
+  -c "DELETE FROM learning_calibration"
+```
+
+Priorities already stored keep their calibrated value until the next detection refreshes them;
+`observed.calibration.prior_priority` holds the prior. Dropping both tables (only after the image
+no longer has migration 015) also needs its `schema_migrations` row removed, or `ahcp-migrate`
+will not recreate them:
+
+```sql
+DROP TABLE IF EXISTS learning_calibration; DROP TABLE IF EXISTS learning_runs;
+DELETE FROM schema_migrations WHERE filename = '015_learning_calibration.sql';
 ```
 
 ## 4. WordPress content

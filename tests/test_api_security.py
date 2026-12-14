@@ -521,6 +521,7 @@ async def test_status_and_learning_need_auth_and_report_ledger_records(
     status_body = (await api.get("/v1/system/status", headers=auth(READER))).json()
     assert status_body["running_analyses"] == [] and status_body["latest_run"] is None
     learning_body = (await api.get("/v1/learning", headers=auth(READER))).json()
-    assert learning_body["impact"] == [] and "no matched control" in learning_body["method"]
+    assert learning_body["impact"] == [] and "nothing is controlled for" in learning_body["method"]
+    assert learning_body["did"]["status"] == "NOT_COMPUTED" and learning_body["calibration"] == []
     capabilities = (await api.get("/v1/capabilities", headers=auth(READER))).json()
     assert capabilities["verified_status"] == "/v1/integrations/health"

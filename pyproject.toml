@@ -38,6 +38,7 @@ ahcp-provider-smoke = "alexios_hermes_control_plane.provider_smoke:run"
 ahcp-migrate = "alexios_hermes_control_plane.db:run_migrations"
 ahcp-retention = "alexios_hermes_control_plane.services.retention:run"
 ahcp-probe-integrations = "alexios_hermes_control_plane.services.integration_probes:run"
+ahcp-learning-refresh = "alexios_hermes_control_plane.services.calibration:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/alexios_hermes_control_plane"]
