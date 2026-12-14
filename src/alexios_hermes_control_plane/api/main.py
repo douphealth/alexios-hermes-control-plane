@@ -40,6 +40,7 @@ from alexios_hermes_control_plane.services import (
     inference,
     integration_health,
     learning,
+    missions,
     opportunities,
     system_status,
     visibility,
@@ -505,7 +506,11 @@ async def get_opportunity(
     row = await opportunities.get(opportunity_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "opportunity not found")
-    return {**row, "history": await opportunities.history(opportunity_id)}
+    return {
+        **row,
+        "history": await opportunities.history(opportunity_id),
+        "work_order": await missions.get(opportunity_id),
+    }
 
 
 @app.post("/v1/opportunities/{opportunity_id}/decision")

@@ -542,3 +542,16 @@ async def test_opportunity_detail_not_limited_to_first_500(api: httpx.AsyncClien
     response = await api.get("/v1/opportunities/opp-1", headers=auth(READER))
     assert response.status_code == 200
     assert response.json()["opportunity_id"] == "opp-1"
+
+
+async def test_approval_creates_one_durable_work_order(api: httpx.AsyncClient) -> None:
+    connection_pool = await db.pool()
+    await _seed_opportunity(connection_pool)
+    body = {"decision": "AUTHORIZED", "note": "prepare mission"}
+    response = await api.post("/v1/opportunities/opp-1/decision", json=body, headers=auth())
+    assert response.status_code == 200
+    detail = await api.get("/v1/opportunities/opp-1", headers=auth(READER))
+    order = detail.json()["work_order"]
+    assert order["state"] == "READY_FOR_HANDOFF"
+    assert order["proposed_owner"] == "index-engine"
+    assert order["brief"]["target"] == "https://gearuptofit.com/sitemap.xml"

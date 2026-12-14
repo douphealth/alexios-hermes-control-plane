@@ -795,6 +795,8 @@
       observed.length ? dl(observed.map(([k, v]) => [k, plainValue(v)])) : muted('None recorded.'),
       h('h4', null, 'Acceptance criteria'),
       list(o.acceptance_criteria, (c) => plainValue(c), 'None recorded.'),
+      h('h4', null, 'Work order'),
+      o.work_order ? dl([['Proposed owner', o.work_order.proposed_owner], ['State', o.work_order.state]]) : muted('No work order recorded.'),
       h('h4', null, 'History'),
       o.history && o.history.length
         ? h('ol', { class: 'history' }, o.history.map((e) => h('li', null,

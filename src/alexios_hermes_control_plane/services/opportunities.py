@@ -11,6 +11,8 @@ import json
 from typing import Any
 from uuid import uuid4
 
+from alexios_hermes_control_plane.services.missions import queue
+
 from alexios_hermes_control_plane.db import pool
 
 TRANSITIONS: dict[str, frozenset[str]] = {
@@ -92,6 +94,14 @@ async def transition(
             actor,
             note,
         )
+        if to_state == "AUTHORIZED":
+            await queue(connection, _row(record))
+        elif to_state == "REJECTED":
+            await connection.execute(
+                "UPDATE mission_orders SET state='CANCELLED' WHERE opportunity_id=$1 "
+                "AND state IN ('READY_FOR_HANDOFF', 'OWNERSHIP_REVIEW')",
+                opportunity_id,
+            )
     return _row(record)
 
 
