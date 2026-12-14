@@ -17,6 +17,23 @@ code actually performed once outcomes exist, and the priors stay visible on ever
   priority         impact*(1-uncertainty)*(0.5+0.5*reversibility)*(1-0.5*risk)/(0.5+cost).
 RECOVERY needs no GSC: technical probes, Bing crawl/performance and GA4 organic sessions each
 detect on their own.
+
+AEO Engine evidence (activities/engine_evidence.py) adds codes that read only what that engine
+measured, each carrying `scope`, the ownership scope it belongs to (contracts/ownership.yaml), so a
+later step can route it to the owning engine; `scope` is also kept in `observed`, which is stored:
+  AI_VISIBILITY_LOSS      ai_visibility.losses, only when losses_status is "evaluated" (a held
+                          or missing evaluation judges nothing and covers nothing);
+  AI_CRAWLER_BLOCKED      an AI landing page with sessions whose crawlers_ok is false;
+  NOT_ANSWER_FIRST        an AI landing page with AI_PAGE_MIN_SESSIONS+ sessions whose
+                          answer_first is false (the AEO Engine's own heuristic);
+  INDEX_RECOVERY_STALLED  a recovery repair went live and the URL Inspection state at the latest
+                          passed 14- or 28-day checkpoint is known and not indexed (no inspection:
+                          unknown, never stalled);
+  ENGINE_ACTION_HIGH_VALUE  a P1/P2 AEO action valued in clicks or AI sessions that waits for the
+                          owner (executor owner, HUMAN_APPROVAL_REQUIRED), among the engine's own
+                          top rows; scope from the row's handler or source.
+Their PRIORS rows are priors like the others, set conservatively: AI-assistant session counts are
+small, and the AEO Engine's values are its own estimates (its confidence adds uncertainty).
 """
 
 import hashlib
@@ -37,6 +54,14 @@ STRIKING_POSITIONS = (8.0, 20.0)
 MONETIZE_MIN_SESSIONS = 20.0
 MONETIZE_SITE_MIN_CLICKS = 5.0
 MAX_PER_SITE_CODE = 5
+AI_PAGE_MIN_SESSIONS = 2.0
+ENGINE_ACTION_PRIORITIES = frozenset({"P1", "P2"})
+ENGINE_ACTION_UNITS = {
+    "clicks/28d": "clicks per 28 days (AEO Engine estimate)",
+    "ai_sessions/28d": "AI-assistant sessions per 28 days (AEO Engine estimate)",
+}
+CONFIDENCE_UNCERTAINTY = {"high": 0.0, "medium": 0.1, "low": 0.2}
+STALL_CHECKPOINTS = (14, 28)
 
 # code: (pathway, uncertainty, risk, reversibility, time_to_signal_days, cost, title)
 PRIORS: dict[str, tuple[str, float, float, float, int, float, str]] = {
@@ -58,6 +83,27 @@ PRIORS: dict[str, tuple[str, float, float, float, int, float, str]] = {
     "LOW_CTR": (GROWTH, 0.5, 0.2, 1.0, 28, 0.2, "CTR below the site's own norm"),
     "STRIKING_DISTANCE": (GROWTH, 0.6, 0.3, 0.9, 28, 0.4, "Ranks 8-20 with demand"),
     "UNMONETIZED_TRAFFIC": (MONETIZATION, 0.6, 0.3, 1.0, 28, 0.3, "Traffic without Amazon clicks"),
+    "AI_VISIBILITY_LOSS": (RECOVERY, 0.5, 0.2, 0.8, 28, 0.4, "AI landing page lost its AI visits"),
+    "AI_CRAWLER_BLOCKED": (RECOVERY, 0.3, 0.2, 1.0, 14, 0.2, "AI crawlers cannot read the page"),
+    "NOT_ANSWER_FIRST": (GROWTH, 0.6, 0.2, 1.0, 28, 0.3, "AI landing page does not answer first"),
+    "INDEX_RECOVERY_STALLED": (
+        RECOVERY,
+        0.5,
+        0.2,
+        0.9,
+        28,
+        0.4,
+        "Recovery repair live, not indexed",
+    ),
+    "ENGINE_ACTION_HIGH_VALUE": (GROWTH, 0.5, 0.3, 0.8, 28, 0.4, "AEO action awaits the owner"),
+}
+# Ownership scope (contracts/ownership.yaml) of the AEO Engine codes; ENGINE_ACTION_HIGH_VALUE takes
+# the scope of the action row itself.
+SCOPES: dict[str, str] = {
+    "AI_VISIBILITY_LOSS": "answerability",
+    "AI_CRAWLER_BLOCKED": "answerability",
+    "NOT_ANSWER_FIRST": "answerability",
+    "INDEX_RECOVERY_STALLED": "canonical_redirect_index_recovery",
 }
 _PROBE_CODES = (
     ("NOINDEX_IN_SITEMAP", "NOINDEX_IN_SITEMAP"),
@@ -82,6 +128,9 @@ CODES_BY_KIND: dict[str, tuple[str, ...]] = {
     "ga4_traffic": ("GA4_ORGANIC_DROP", "UNMONETIZED_TRAFFIC"),
     "bing_performance": ("BING_CLICKS_DROP",),
     "top_pages": ("LOW_CTR", "STRIKING_DISTANCE"),
+    "ai_visibility": ("AI_VISIBILITY_LOSS", "AI_CRAWLER_BLOCKED", "NOT_ANSWER_FIRST"),
+    "engine_recovery": ("INDEX_RECOVERY_STALLED",),
+    "engine_actions": ("ENGINE_ACTION_HIGH_VALUE",),
 }
 
 
@@ -500,6 +549,216 @@ def _monetization(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(found, key=lambda o: -o["priority"])[:MAX_PER_SITE_CODE]
 
 
+def _scoped(opportunity: dict[str, Any], scope: str | None) -> dict[str, Any]:
+    opportunity["scope"] = scope
+    opportunity["observed"]["scope"] = scope
+    return opportunity
+
+
+def _top(found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(found, key=lambda o: (-o["priority"], o["target"]))[:MAX_PER_SITE_CODE]
+
+
+def _ai_visibility(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = item.get("payload") or {}
+    ids = [str(item.get("evidence_id"))]
+    stale = 0.2 if payload.get("stale") else 0.0
+    window = {"period": payload.get("period"), "prior_period": payload.get("prior")}
+    losses: list[dict[str, Any]] = []
+    if payload.get("losses_status") == "evaluated":
+        for row in payload.get("losses") or []:
+            prior, recent = _num(row.get("prior")), _num(row.get("recent"))
+            if not row.get("url") or prior is None or recent is None or prior <= recent:
+                continue
+            losses.append(
+                _make(
+                    site,
+                    "AI_VISIBILITY_LOSS",
+                    str(row["url"]),
+                    evidence_ids=ids,
+                    observed={"ai_sessions": [prior, recent], **window},
+                    stake=prior - recent,
+                    stake_unit="AI-assistant sessions lost (GA4, AEO Engine's lost pages)",
+                    criteria=[
+                        {
+                            "check": "the page has AI-assistant sessions again in the AEO "
+                            "Engine's next 28-day period",
+                            "within_days": 28,
+                        }
+                    ],
+                    reasons=["AI_SESSIONS_TO_ZERO" if recent == 0 else "AI_SESSIONS_DOWN"],
+                    uncertainty_add=stale,
+                )
+            )
+    blocked: list[dict[str, Any]] = []
+    not_first: list[dict[str, Any]] = []
+    if payload.get("status") in ("measured", "too_few"):
+        extra = stale + (0.2 if payload.get("status") == "too_few" else 0.0)
+        for page in payload.get("pages") or []:
+            url, sessions = str(page.get("url") or ""), _num(page.get("sessions"))
+            if not url or sessions is None or sessions <= 0:
+                continue
+            seen = {"ai_sessions_28d": sessions, "google_index": page.get("google_index"), **window}
+            unit = "AI-assistant sessions (28 days, GA4)"
+            if page.get("crawlers_ok") is False:
+                blocked.append(
+                    _make(
+                        site,
+                        "AI_CRAWLER_BLOCKED",
+                        url,
+                        evidence_ids=ids,
+                        observed={**seen, "crawlers_ok": False},
+                        stake=sessions,
+                        stake_unit=unit,
+                        criteria=[
+                            {
+                                "check": "crawlers_ok true for the page in the AEO Engine's "
+                                "ai_visibility (robots.txt and GPTBot fetch)",
+                                "within_days": 14,
+                            }
+                        ],
+                        reasons=["CRAWLERS_OK_FALSE"],
+                        uncertainty_add=extra,
+                    )
+                )
+            if page.get("answer_first") is False and sessions >= AI_PAGE_MIN_SESSIONS:
+                not_first.append(
+                    _make(
+                        site,
+                        "NOT_ANSWER_FIRST",
+                        url,
+                        evidence_ids=ids,
+                        observed={**seen, "answer_first": False},
+                        stake=sessions,
+                        stake_unit=unit,
+                        criteria=[
+                            {
+                                "check": "answer_first true for the page in the AEO Engine's "
+                                "ai_visibility",
+                                "within_days": 28,
+                            },
+                            {
+                                "check": f"AI-assistant sessions on the page not below "
+                                f"{sessions:.0f} per 28 days",
+                                "within_days": 56,
+                            },
+                        ],
+                        reasons=["ANSWER_FIRST_FALSE"],
+                        uncertainty_add=extra,
+                    )
+                )
+    found = [*_top(losses), *_top(blocked), *_top(not_first)]
+    return [_scoped(o, SCOPES[o["code"]]) for o in found]
+
+
+def _engine_recovery(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = item.get("payload") or {}
+    ids = [str(item.get("evidence_id"))]
+    stale = 0.2 if payload.get("stale") else 0.0
+    found: list[dict[str, Any]] = []
+    for entry in payload.get("tracking") or []:
+        checks = entry.get("checks") or {}
+        passed = [
+            (days, checks[str(days)])
+            for days in STALL_CHECKPOINTS
+            if isinstance(checks.get(str(days)), dict) and checks[str(days)].get("passed")
+        ]
+        if not entry.get("url") or not passed:
+            continue
+        days, check = passed[-1]
+        state = check.get("state")
+        if state is None or state == "indexed":
+            continue  # no inspection in the window is unknown, never "not indexed"
+        clicks = _num(entry.get("clicks"))
+        stake, unit = (
+            (clicks, "clicks (Google 16 months + Bing, AEO recovery cohort)")
+            if clicks
+            else (5.0, "prior (no volume known)")
+        )
+        found.append(
+            _make(
+                site,
+                "INDEX_RECOVERY_STALLED",
+                str(entry["url"]),
+                evidence_ids=ids,
+                observed={
+                    "first_live": entry.get("first_live"),
+                    "repairs": entry.get("repairs"),
+                    "baseline_state": entry.get("baseline_state"),
+                    "checkpoint_days": days,
+                    "state": state,
+                },
+                stake=stake,
+                stake_unit=unit,
+                criteria=[{"check": "URL Inspection reports the page indexed", "within_days": 28}],
+                reasons=[f"NOT_INDEXED_AT_{days}D"],
+                uncertainty_add=stale,
+            )
+        )
+    return [_scoped(o, SCOPES[o["code"]]) for o in _top(found)]
+
+
+def _engine_actions(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = item.get("payload") or {}
+    ids = [str(item.get("evidence_id"))]
+    stale = 0.2 if payload.get("stale") else 0.0
+    found: list[dict[str, Any]] = []
+    for row in payload.get("top") or []:
+        value, unit = _num(row.get("value")), str(row.get("unit") or "")
+        if (
+            row.get("executor") != "owner"
+            or row.get("execution") != "HUMAN_APPROVAL_REQUIRED"
+            or row.get("priority") not in ENGINE_ACTION_PRIORITIES
+            or unit not in ENGINE_ACTION_UNITS
+            or value is None
+            or value <= 0
+        ):
+            continue
+        confidence = str(row.get("confidence") or "low")
+        target = str(row.get("link") or "") or f"https://{site}/#aeo-action-{row.get('id')}"
+        opportunity = _make(
+            site,
+            "ENGINE_ACTION_HIGH_VALUE",
+            target,
+            evidence_ids=ids,
+            observed={
+                "aeo_action_id": row.get("id"),
+                "priority": row.get("priority"),
+                "action": row.get("action"),
+                "source": row.get("source"),
+                "value": value,
+                "unit": unit,
+                "basis": row.get("basis"),
+                "confidence": confidence,
+                "risk": row.get("risk"),
+            },
+            stake=value,
+            stake_unit=ENGINE_ACTION_UNITS[unit],
+            criteria=[
+                {
+                    "check": f"AEO Engine action {row.get('id')} closed with evidence "
+                    "or no longer raised",
+                    "within_days": 28,
+                }
+            ],
+            reasons=[f"AEO_{row.get('priority')}", f"CONFIDENCE_{confidence.upper()}"],
+            uncertainty_add=CONFIDENCE_UNCERTAINTY.get(confidence, 0.2) + stale,
+        )
+        found.append(_scoped(opportunity, row.get("scope")))
+    return _top(found)
+
+
+def _judged(kind: str, item: dict[str, Any], code: str) -> bool:
+    """Whether this run's evidence could judge (site, code): an AEO Engine block that reports its
+    own data missing or held covers nothing, so an open opportunity is not closed by it."""
+    payload = item.get("payload") or {}
+    if code == "AI_VISIBILITY_LOSS":
+        return bool(payload.get("losses_status") == "evaluated")
+    if kind == "ai_visibility":
+        return payload.get("status") in ("measured", "too_few")
+    return True
+
+
 def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
     """(opportunities, covered (site, code) pairs) from one run's evidence."""
     by_site: dict[str, dict[str, dict[str, Any]]] = {}
@@ -510,8 +769,10 @@ def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tu
     found: list[dict[str, Any]] = []
     covered: set[tuple[str, str]] = set()
     for site, kinds in sorted(by_site.items()):
-        for kind in kinds:
-            covered.update((site, code) for code in CODES_BY_KIND.get(kind, ()))
+        for kind, item in kinds.items():
+            covered.update(
+                (site, code) for code in CODES_BY_KIND.get(kind, ()) if _judged(kind, item, code)
+            )
         pages_item = kinds.get("top_pages") or {}
         pages = {
             str(row.get("page", "")).rstrip("/").lower(): row
@@ -542,5 +803,11 @@ def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tu
             )
         if pages_item:
             found += _growth(site, pages_item)
+        if "ai_visibility" in kinds:
+            found += _ai_visibility(site, kinds["ai_visibility"])
+        if "engine_recovery" in kinds:
+            found += _engine_recovery(site, kinds["engine_recovery"])
+        if "engine_actions" in kinds:
+            found += _engine_actions(site, kinds["engine_actions"])
     unique = {item["opportunity_id"]: item for item in found}
     return sorted(unique.values(), key=lambda o: (-o["priority"], o["opportunity_id"])), covered

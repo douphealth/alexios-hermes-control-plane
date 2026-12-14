@@ -18,11 +18,13 @@ when nothing meaningful moved. Two pieces decide reuse instead:
    - noise floors: a position change counts only when both windows have at least 100 impressions
      (an average over fewer impressions swings by whole pages on a single query), and the
      relative position limit reflects how flat click-through is beyond the first page;
-   - GA4/Bing exports (ga4_traffic, bing_performance, bing_crawl): the models see these only as
-     one-line summaries and the deterministic detectors (services/pathways.py) watch their values,
-     so they are material when the detectors find something the original analysis did not have
-     (cleared findings are not: they need no model work) or a state flag changes (export went
-     stale, a 28-day comparison became possible);
+   - GA4/Bing exports (ga4_traffic, bing_performance, bing_crawl) and the AEO Engine's evidence
+     (ai_visibility, engine_actions, engine_impact, engine_revenue, engine_recovery,
+     engine_ownership): the models see these only as one-line summaries and the deterministic
+     detectors (services/pathways.py) watch their values, so they are material when the
+     detectors find something the original analysis did not have (cleared findings are not: they
+     need no model work) or a state flag changes (export went stale, a 28-day comparison became
+     possible);
    - technical_health, index_health and any other kind: any change to the payload outside
      volatile fields (timestamps, ages, latencies). Crawl, status, robots, sitemap and index
      changes are always material.
@@ -44,6 +46,21 @@ POSITION_ROW = 2.0
 POSITION_REL = 0.10
 MIN_IMPRESSIONS_FOR_POSITION = 100.0
 MIN_CLICKS_FOR_TOP = 5.0
+# Kinds the deterministic detectors own (services/pathways.py): GA4/Bing exports and the AEO
+# Engine's evidence (activities/engine_evidence.py).
+DETECTOR_KINDS = frozenset(
+    {
+        "ga4_traffic",
+        "bing_performance",
+        "bing_crawl",
+        "ai_visibility",
+        "engine_actions",
+        "engine_impact",
+        "engine_revenue",
+        "engine_recovery",
+        "engine_ownership",
+    }
+)
 _VOLATILE = frozenset(
     {
         "observed_at",
@@ -103,7 +120,7 @@ def _item_signature(item: dict[str, Any]) -> dict[str, Any]:
         ]
         top = sorted(rows, key=lambda r: (-(_num(r.get("clicks")) or 0.0), str(r.get(key))))
         return {"type": "rows", "top": {str(row.get(key)): _metrics(row) for row in top[:TOP_N]}}
-    if kind in ("ga4_traffic", "bing_performance", "bing_crawl"):
+    if kind in DETECTOR_KINDS:
         return _detector_signature(item, payload)
     return {"type": "exact", "digest": _digest(_strip(payload))}
 
@@ -116,10 +133,11 @@ def _detector_signature(item: dict[str, Any], payload: dict[str, Any]) -> dict[s
 
     found, _ = pathways.detect([{**item, "site_id": item.get("site_id") or "-"}])
     daily = payload.get("organic_daily") or payload.get("daily") or {}
-    flags = {
-        "stale": payload.get("stale"),
-        "comparable": daily.get("comparable") if isinstance(daily, dict) else None,
-    }
+    if isinstance(daily, dict) and daily:
+        comparable = daily.get("comparable")
+    else:  # AEO Engine evidence states whether a prior period exists on the payload itself
+        comparable = payload.get("comparable") if not daily else None
+    flags = {"stale": payload.get("stale"), "comparable": comparable}
     detections = sorted(f"{o['code']}|{o['target']}" for o in found)
     return {"type": "detections", "detections": detections, "flags": flags}
 

@@ -6,11 +6,12 @@ from typing import Any
 
 import httpx
 import pytest
-from engine_fixtures import OWNERSHIP_YAML, SITE, files, geo, impact, recovery
+from engine_fixtures import OWNERSHIP_YAML, SITE, actions, files, geo, impact, recovery
 
 from alexios_hermes_control_plane.activities import engine_evidence
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.services import ownership, repo_files
+from alexios_hermes_control_plane.services.materiality import material_changes, signature
 
 TODAY = date(2026, 12, 14)
 
@@ -155,6 +156,32 @@ def test_stale_flags_follow_each_files_cadence() -> None:
 def test_too_few_sessions_is_not_comparable() -> None:
     items, _ = _build(**{f"data/geo/{SITE}.json": geo(status="too_few", sessions=3)})
     assert items["ai_visibility"]["payload"]["comparable"] is False
+
+
+def test_materiality_follows_new_detections_and_flags() -> None:
+    def sig(**overrides: Any) -> dict[str, Any]:
+        evidence, _ = engine_evidence.build_evidence(
+            [SITE], files(**overrides), "example/aeo", TODAY, "now", 3
+        )
+        return signature(
+            objective="o", mode="m", context={"evidence": evidence}, prompt_version="p", routing={}
+        )
+
+    base = sig()
+    # Counters drift without a new finding: immaterial.
+    assert material_changes(base, sig(**{f"data/geo/{SITE}.json": geo(sessions=41)})) == []
+    more = actions()
+    more[0]["value"] = 125.0
+    assert material_changes(base, sig(**{"data/actions.json": more})) == []
+    # A new finding is material; the file going stale is a state change.
+    extra = geo()
+    extra["ai_visibility"]["pages"].append(
+        {"url": "https://x.test/new-block/", "sessions": 3, "crawlers_ok": False}
+    )
+    reasons = material_changes(base, sig(**{f"data/geo/{SITE}.json": extra}))
+    assert any("new detections" in r and "AI_CRAWLER_BLOCKED" in r for r in reasons)
+    stale = material_changes(base, sig(**{f"data/geo/{SITE}.json": geo(updated="2026-12-01")}))
+    assert any("state changed" in r for r in stale)
 
 
 def test_raw_urls_cannot_leave_the_repository() -> None:
