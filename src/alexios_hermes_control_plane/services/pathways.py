@@ -26,6 +26,10 @@ later step can route it to the owning engine; `scope` is also kept in `observed`
   AI_CRAWLER_BLOCKED      an AI landing page with sessions whose crawlers_ok is false;
   NOT_ANSWER_FIRST        an AI landing page with AI_PAGE_MIN_SESSIONS+ sessions whose
                           answer_first is false (the AEO Engine's own heuristic);
+  SITE_INDEX_SUPPRESSED   the AEO Engine's recovery file flags the whole site as suppressed in
+                          Google's index (its own `suppressed`), or its own counts show fewer than
+                          SITE_INDEXED_SHARE_FLOOR of SITE_INDEX_MIN_PAGES+ pages indexed: one
+                          site-level RECOVERY opportunity, staked on the unindexed cohort's clicks;
   INDEX_RECOVERY_STALLED  a recovery repair went live and the URL Inspection state at the latest
                           passed 14- or 28-day checkpoint is known and not indexed (no inspection:
                           unknown, never stalled);
@@ -105,7 +109,20 @@ PRIORS: dict[str, tuple[str, float, float, float, int, float, str]] = {
         "Recovery repair live, not indexed",
     ),
     "ENGINE_ACTION_HIGH_VALUE": (GROWTH, 0.5, 0.3, 0.8, 28, 0.4, "AEO action awaits the owner"),
+    "SITE_INDEX_SUPPRESSED": (
+        RECOVERY,
+        0.3,
+        0.2,
+        0.9,
+        56,
+        0.6,
+        "Most of the site is not indexed",
+    ),
 }
+# SITE_INDEX_SUPPRESSED without the AEO Engine's own flag: indexed / total below this share, on a
+# site with at least this many pages (the AEO Engine's counts, as published).
+SITE_INDEXED_SHARE_FLOOR = 0.05
+SITE_INDEX_MIN_PAGES = 20
 # Ownership scope (contracts/ownership.yaml) of the AEO Engine codes; ENGINE_ACTION_HIGH_VALUE takes
 # the scope of the action row itself.
 SCOPES: dict[str, str] = {
@@ -113,6 +130,7 @@ SCOPES: dict[str, str] = {
     "AI_CRAWLER_BLOCKED": "answerability",
     "NOT_ANSWER_FIRST": "answerability",
     "INDEX_RECOVERY_STALLED": "canonical_redirect_index_recovery",
+    "SITE_INDEX_SUPPRESSED": "canonical_redirect_index_recovery",
 }
 _PROBE_CODES = (
     ("NOINDEX_IN_SITEMAP", "NOINDEX_IN_SITEMAP"),
@@ -138,7 +156,7 @@ CODES_BY_KIND: dict[str, tuple[str, ...]] = {
     "bing_performance": ("BING_CLICKS_DROP",),
     "top_pages": ("LOW_CTR", "STRIKING_DISTANCE"),
     "ai_visibility": ("AI_VISIBILITY_LOSS", "AI_CRAWLER_BLOCKED", "NOT_ANSWER_FIRST"),
-    "engine_recovery": ("INDEX_RECOVERY_STALLED",),
+    "engine_recovery": ("SITE_INDEX_SUPPRESSED", "INDEX_RECOVERY_STALLED"),
     "engine_actions": ("ENGINE_ACTION_HIGH_VALUE",),
 }
 
@@ -660,10 +678,68 @@ def _ai_visibility(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
     return [_scoped(o, SCOPES[o["code"]]) for o in found]
 
 
+def _site_suppressed(
+    site: str, payload: dict[str, Any], ids: list[str], stale: float
+) -> list[dict[str, Any]]:
+    """One site-level opportunity when the AEO Engine reports the site suppressed (its flag as
+    published: only an explicit True counts) or its own counts show almost nothing indexed."""
+    indexed, total = _num(payload.get("indexed")), _num(payload.get("total"))
+    share = indexed / total if indexed is not None and total else None
+    if payload.get("suppressed") is True:
+        reason = "AEO_REPORTS_SUPPRESSED"
+    elif (
+        share is not None
+        and total is not None
+        and total >= SITE_INDEX_MIN_PAGES
+        and share < SITE_INDEXED_SHARE_FLOOR
+    ):
+        reason = f"INDEXED_SHARE_BELOW_{round(SITE_INDEXED_SHARE_FLOOR * 100)}PCT"
+    else:
+        return []
+    counts = payload.get("counts") or {}
+    clicks = sum(_num(row.get("clicks")) or 0.0 for row in payload.get("top") or [])
+    stake, unit = (
+        (clicks, "clicks (Google 16 months + Bing) of the AEO Engine's top unindexed URLs")
+        if clicks
+        else (50.0, "prior (no volume known)")
+    )
+    criteria: list[dict[str, Any]] = [
+        {
+            "check": "the AEO Engine recovery file no longer reports the site suppressed and "
+            f"at least {round(SITE_INDEXED_SHARE_FLOOR * 100)}% of its pages indexed",
+            "within_days": 56,
+        }
+    ]
+    if indexed is not None:
+        criteria.append({"check": f"more than {int(indexed)} pages indexed", "within_days": 28})
+    opportunity = _make(
+        site,
+        "SITE_INDEX_SUPPRESSED",
+        site,
+        evidence_ids=ids,
+        observed={
+            "indexed": indexed,
+            "total": total,
+            "indexed_share": round(share, 4) if share is not None else None,
+            "aeo_suppressed": payload.get("suppressed"),
+            "unindexed_with_value": _num(counts.get("cohort")),
+            "commercial": _num(counts.get("commercial")),
+            "causes": counts.get("causes") or {},
+        },
+        stake=stake,
+        stake_unit=unit,
+        criteria=criteria,
+        reasons=[reason],
+        uncertainty_add=stale,
+    )
+    return [_scoped(opportunity, SCOPES["SITE_INDEX_SUPPRESSED"])]
+
+
 def _engine_recovery(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
     payload = item.get("payload") or {}
     ids = [str(item.get("evidence_id"))]
     stale = 0.2 if payload.get("stale") else 0.0
+    suppressed = _site_suppressed(site, payload, ids, stale)
     found: list[dict[str, Any]] = []
     for entry in payload.get("tracking") or []:
         checks = entry.get("checks") or {}
@@ -704,7 +780,7 @@ def _engine_recovery(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:
                 uncertainty_add=stale,
             )
         )
-    return [_scoped(o, SCOPES[o["code"]]) for o in _top(found)]
+    return suppressed + [_scoped(o, SCOPES[o["code"]]) for o in _top(found)]
 
 
 def _engine_actions(site: str, item: dict[str, Any]) -> list[dict[str, Any]]:

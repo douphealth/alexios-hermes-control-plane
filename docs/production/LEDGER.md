@@ -147,3 +147,32 @@ One line per verified fact or decision; newest last. No secrets.
   - Calibration: no multiplier (baseline below 1 click/week); every pathway prior stands.
   - Reading: the edited pages barely had search traffic; one post week is all the export allows
     yet; impressions moved relative to controls, clicks did not. Not a causal claim (RUNBOOK).
+
+## Integration of the engine-brain workstreams (verified 2026-12-14)
+- Merged on this branch: engine evidence + detectors (90b96cc), daily digest (fc15ae8), per-site
+  analysis and prompt-cache telemetry (f47036c; per-site ships OFF, BENCHMARKS.md), matched-control
+  learning (646d758), ownership-aware dispatch, holdouts and write-path enforcement (0676ff9).
+- Fix found in integration: migration 014 gave every existing opportunity `holdout=false`, so the
+  learning comparison would have counted never-randomized rows as the worked-on arm. 014 now adds
+  `holdout_at` (set in either arm when a row takes part in a draw); services/calibration.py
+  compares only rows with `holdout_at` and reports "not available" without the column.
+- Gates on the merged tree: ruff format/check, mypy strict (79 files), pytest 440 passed
+  (PostgreSQL-backed, replay fixtures included), console browser suite 29/29 desktop + iPhone 13,
+  staging WordPress: hermes-cw conditional-write checks (a)-(l) all PASS, staging acceptance 7/7
+  PASS (staging torn down after), backup/restore drill ALL PASSED (27 tables), Temporal on
+  PostgreSQL restart smoke PASSED. CI green on 0676ff9 (test, console-e2e).
+- Live read-only data check (2026-12-14, public engine files and public pages; nothing written):
+  - ACE's weekly Search Console export (`data/gsc/<site>/page_weekly.csv`, "every page with
+    impressions") holds 13 gearuptofit.com pages (1 page per week since 2026-10-26) while ACE's edit
+    log has 1,344 edits on 799 gearuptofit.com URLs; affiliatemarketingforsuccess.com: 1 page in
+    the export, 54 edits on 29 URLs. This, not URL matching, is why 2,444 of 2,992 edits are
+    "not in export" for the learning run (plantastichaven.com: 207 of 214 edits matched).
+  - The AEO Engine's recovery file agrees: gearuptofit.com 1 of 468 pages indexed, `suppressed`
+    true; affiliatemarketingforsuccess.com 1 of 93, `suppressed` false.
+  - 100 random ACE-edited gearuptofit.com URLs fetched: 51 serve `index`, 48 `noindex, follow`,
+    1 redirects. 47 of the 48 noindexed URLs are outside the AEO Engine's recovery cohort, and its
+    fix log has no noindex action for the site; who set them is not established here.
+- New detector from this finding: SITE_INDEX_SUPPRESSED (services/pathways.py) on the AEO Engine's
+  own recovery counts (its `suppressed` flag, or under 5% of 20+ pages indexed), scope
+  canonical_redirect_index_recovery (Index Engine). Live: gearuptofit.com priority 5.12 and
+  affiliatemarketingforsuccess.com 3.56, the two highest in the portfolio (next 1.13).

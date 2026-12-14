@@ -17,6 +17,7 @@ AEO_CODES = {
     "NOT_ANSWER_FIRST",
     "INDEX_RECOVERY_STALLED",
     "ENGINE_ACTION_HIGH_VALUE",
+    "SITE_INDEX_SUPPRESSED",
 }
 
 
@@ -103,6 +104,46 @@ def test_stale_and_thin_evidence_add_uncertainty() -> None:
     few = geo(status="too_few", sessions=9)
     thin = {o["code"]: o for o in pathways.detect(_evidence(**{f"data/geo/{SITE}.json": few}))[0]}
     assert thin["NOT_ANSWER_FIRST"]["uncertainty"] > fresh["NOT_ANSWER_FIRST"]["uncertainty"]
+
+
+def test_a_site_the_aeo_engine_reports_suppressed_is_one_site_level_recovery() -> None:
+    doc = recovery()
+    found, covered = pathways.detect(_evidence(**{f"data/recovery/{SITE}.json": doc}))
+    assert "SITE_INDEX_SUPPRESSED" not in _codes(found)  # suppressed False: judged, nothing found
+    assert (SITE, "SITE_INDEX_SUPPRESSED") in covered
+    doc["suppressed"] = True
+    evidence = _evidence(**{f"data/recovery/{SITE}.json": doc})
+    found, _ = pathways.detect(evidence)
+    (site_level,) = [o for o in found if o["code"] == "SITE_INDEX_SUPPRESSED"]
+    assert site_level["target"] == SITE and site_level["pathway"] == "RECOVERY"
+    assert site_level["scope"] == "canonical_redirect_index_recovery"
+    observed = site_level["observed"]
+    assert (observed["indexed"], observed["total"], observed["indexed_share"]) == (3, 20, 0.15)
+    assert observed["stake"] == 20.0 and observed["stake_unit"].startswith("clicks")
+    assert site_level["reason_codes"] == ["SITE_INDEX_SUPPRESSED", "AEO_REPORTS_SUPPRESSED"]
+    assert [c["check"] for c in site_level["acceptance_criteria"]][1] == "more than 3 pages indexed"
+    assert site_level["evidence_ids"] == [
+        e["evidence_id"] for e in evidence if e["kind"] == "engine_recovery"
+    ]
+    # Anything but an explicit True is not "suppressed" (3 of 20 indexed is above the floor).
+    for value in (None, "true", 1):
+        doc["suppressed"] = value
+        found, _ = pathways.detect(_evidence(**{f"data/recovery/{SITE}.json": doc}))
+        assert "SITE_INDEX_SUPPRESSED" not in _codes(found)
+
+
+def test_almost_nothing_indexed_is_a_site_level_recovery_without_the_flag() -> None:
+    doc = recovery()
+    doc["suppressed"], doc["indexed"], doc["total"] = False, 0, 20
+    found, _ = pathways.detect(_evidence(**{f"data/recovery/{SITE}.json": doc}))
+    (site_level,) = [o for o in found if o["code"] == "SITE_INDEX_SUPPRESSED"]
+    assert site_level["reason_codes"][1] == "INDEXED_SHARE_BELOW_5PCT"
+    assert site_level["observed"]["aeo_suppressed"] is False
+    # Too few pages to judge a share, or no counts at all: nothing.
+    for indexed, total in ((0, 19), (None, 20), (0, None), (1, 20)):
+        doc["indexed"], doc["total"] = indexed, total
+        found, _ = pathways.detect(_evidence(**{f"data/recovery/{SITE}.json": doc}))
+        assert "SITE_INDEX_SUPPRESSED" not in _codes(found), (indexed, total)
 
 
 def test_recovery_without_inspection_is_unknown_not_stalled() -> None:
