@@ -25,6 +25,8 @@ const TABS = [
   ['exec', 'Execution & Decisions'],
   ['results', 'Results & Learning'],
 ];
+// services/dispatch.py ENGINE_LABELS, as the console names the engines.
+const ENGINE = { aeo: 'AEO Engine', ace: 'ACE', 'index-engine': 'Index Engine' };
 const VIEWPORTS = {
   desktop: { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 },
   mobile: { ...devices['iPhone 13'], deviceScaleFactor: 1 },
@@ -169,7 +171,8 @@ async function run(viewport) {
 
     await step('Command Center shows the seeded records; missing data stays missing', async () => {
       await contains(page, '#blockers', 'UNRESOLVED_WRITE', 'INTEGRATION_FAILED', 'INTEGRATION_DEGRADED');
-      await contains(page, '#missions', '[fixture] Collapse a three-hop redirect chain');
+      await contains(page, '#missions', '[fixture] Collapse a three-hop redirect chain',
+        'Owner: Index Engine (canonical_redirect_index_recovery)', 'Waiting on Index Engine');
       await contains(page, '#health', 'NOT_CONFIGURED', 'FAILED', 'VERIFIED', 'last verified never');
       await contains(page, '#spend', 'of 5.0 USD limit', '13200', 'of 200000 limit', '3 made, 3 avoided, 1 refused, 1 failed');
       await contains(page, '#verified', '7-day window', '+16.7%');
@@ -179,6 +182,12 @@ async function run(viewport) {
       const approvals = await page.locator('#approvals li.approval').count();
       assert(approvals >= 1, 'at least one approval is pending');
       assert(await page.locator('#approvals button:has-text("Authorize")').count() === approvals, 'one Authorize button per approval');
+      // Each approval names the engine that owns the work; a measurement holdout is never offered.
+      assert(await page.locator('#approvals li.approval:has-text("Owner: ")').count() === approvals,
+        'every approval names its owner');
+      await contains(page, '#approvals', 'Owner: ACE (affiliate_links)', 'Authorize hands this to ACE.',
+        'Owner: AEO Engine (seo_titles_descriptions)', 'Authorize hands this to AEO Engine.');
+      await lacks(page, '#approvals', '[fixture] Held out');
       await noOverflow(page, 'Command Center');
       await shot(page, viewport, 'command-center');
     });
@@ -216,11 +225,18 @@ async function run(viewport) {
       await item.locator('input').fill(note);
       await item.locator('button:has-text("Authorize")').click();
       await status(page, 'Authorized:');
+      await status(page, 'Hermes hands it to');
       await until(async () => (await page.locator(`#approvals li[data-opportunity="${id}"]`).count()) === 0,
         'the approval leaves the queue');
       const record = await page.evaluate(async (oid) => (await fetch(`/v1/opportunities/${oid}`)).json(), id);
       assert(record.state === 'AUTHORIZED' && record.decided_by === 'owner' && record.decision_note === note,
         `stored decision: ${JSON.stringify([record.state, record.decided_by, record.decision_note])}`);
+      // Ownership and dispatch fields of GET /v1/opportunities: handed over at the next analysis run.
+      assert(ENGINE[record.owner_engine] && typeof record.scope === 'string' && record.holdout === false
+        && record.dispatch_state === 'NOT_DISPATCHED' && record.dispatch_ref === null
+        && record.dispatched_at === null && record.completed_at === null && record.completed_ref === null,
+        `dispatch fields: ${JSON.stringify([record.scope, record.owner_engine, record.dispatch_state, record.holdout])}`);
+      await contains(page, `#missions`, `Authorized: Hermes hands this to ${ENGINE[record.owner_engine]} at its next analysis run.`);
     });
 
     await step('Websites: one row per site with flags, writes, health and opportunities', async () => {
@@ -259,7 +275,23 @@ async function run(viewport) {
         'focus moves to the detail view');
       await page.click('#opportunities tr[data-opportunity="opp-fx-redirects"] button');
       await contains(page, '#opp-detail', 'PRIORITIZED → AUTHORIZED by owner', 'ev-fx-redirect-probe',
-        'one redirect hop at most', 'hops');
+        'one redirect hop at most', 'hops', 'Index Engine (canonical_redirect_index_recovery)',
+        'Waiting on Index Engine: no matching queue item yet', 'AUTHORIZED, state unchanged, noted by dispatch',
+        'NEEDS_OWNER_ACTION: Index Engine owns');
+      await contains(page, '#opportunities tr[data-opportunity="opp-fx-heldout"]', 'held out', 'Owner: AEO Engine (answerability)');
+      await contains(page, '#opportunities tr[data-opportunity="opp-fx-done"]', 'VALIDATED', 'done by owner');
+      await page.click('#opportunities tr[data-opportunity="opp-fx-dispatched"] button');
+      await contains(page, '#opp-detail', 'Handed to AEO Engine: queue item aeo:data/actions.json#4021',
+        'AEO Engine (content)');
+      await page.click('#opportunities tr[data-opportunity="opp-fx-done"] button');
+      await contains(page, '#opp-detail', 'Done by AEO Engine: aeo:data/fixes/tools.fixture.example.json:faq_schema:88@fixture',
+        'EXECUTING → VALIDATED by dispatch');
+      // A measurement holdout says so and offers no Authorize button (the API would answer 409).
+      await page.click('#opportunities tr[data-opportunity="opp-fx-heldout"] button');
+      await contains(page, '#opp-detail', 'Held out for measurement', 'it cannot be authorized',
+        'DISCOVERED, state unchanged, noted by holdout');
+      assert(await page.locator('#opp-detail button:has-text("Authorize")').count() === 0, 'no Authorize for a holdout');
+      assert(await page.locator('#opp-detail button:has-text("Reject")').count() === 1, 'a holdout may still be rejected');
       await noOverflow(page, 'Intelligence & Opportunities');
       await shot(page, viewport, 'intelligence-opportunities');
       await page.click('#opp-detail button:has-text("Close details")');

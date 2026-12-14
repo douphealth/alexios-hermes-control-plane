@@ -26,6 +26,15 @@
   const HEALTH_CLASS = {
     VERIFIED: 'ok', DEGRADED: 'warn', FAILED: 'bad', NOT_CONFIGURED: 'neutral', UNVERIFIED: 'warn',
   };
+  // Engines of the ownership contract (services/dispatch.py ENGINE_LABELS). Others show their id.
+  const ENGINE_LABEL = { aeo: 'AEO Engine', ace: 'ACE', 'index-engine': 'Index Engine' };
+  // Dispatch states other than NOT_DISPATCHED (services/opportunities.py DISPATCH_STATES).
+  const DISPATCH_BADGE = {
+    DISPATCHED: ['handed to owner', 'ok'],
+    NEEDS_OWNER_ACTION: ['waiting on owner', 'warn'],
+    COMPLETED_BY_OWNER: ['done by owner', 'ok'],
+    HELD_OUT: ['held out', 'neutral'],
+  };
 
   const state = {
     session: null,
@@ -486,16 +495,23 @@
 
   function decisionForm(opp) {
     if (!has(CONTROLS_WRITE)) return scopeNote(CONTROLS_WRITE, 'authorize or reject opportunities');
-    const canAuthorize = opp.state === 'PRIORITIZED';
+    // A measurement holdout is never authorized (the API answers 409): no Authorize button.
+    const canAuthorize = opp.state === 'PRIORITIZED' && !opp.holdout;
     const canReject = REJECTABLE.includes(opp.state);
-    if (!canAuthorize && !canReject) return muted(`No decision is possible from ${opp.state}.`);
+    const heldOut = opp.holdout
+      ? muted('Held out for measurement: it cannot be authorized. Rejecting it is still possible.')
+      : null;
+    if (!canAuthorize && !canReject) return heldOut || muted(`No decision is possible from ${opp.state}.`);
     const { input, field } = noteField('Decision note', 'Why (required)');
     const decide = (decision, button) => {
       const note = requireNote(input);
       if (note === null) return;
       runAction(button, async () => {
         await api('POST', `/v1/opportunities/${encodeURIComponent(opp.opportunity_id)}/decision`, { decision, note });
-        return `${decision === 'AUTHORIZED' ? 'Authorized' : 'Rejected'}: ${opp.title}.`;
+        if (decision !== 'AUTHORIZED') return `Rejected: ${opp.title}.`;
+        return opp.owner_engine
+          ? `Authorized: ${opp.title}. Hermes hands it to ${engineName(opp.owner_engine)} at its next analysis run.`
+          : `Authorized: ${opp.title}. Owner unknown: it is handed to no engine yet.`;
       });
     };
     const buttons = [];
@@ -509,7 +525,7 @@
       b.addEventListener('click', () => decide('REJECTED', b));
       buttons.push(b);
     }
-    const form = h('form', { class: 'action-form', novalidate: true }, field, h('div', { class: 'buttons' }, buttons));
+    const form = h('form', { class: 'action-form', novalidate: true }, heldOut, field, h('div', { class: 'buttons' }, buttons));
     form.addEventListener('submit', (ev) => ev.preventDefault());
     return form;
   }
@@ -573,11 +589,59 @@
       muted('From the inference ledger since 00:00 UTC. Unpriced calls add tokens but no USD.'));
   }
 
+  // ---- Ownership and dispatch (services/dispatch.py) -------------------------------------
+  // Hermes never writes for another engine: authorized work is handed to the scope's owner.
+
+  const engineName = (id) => ENGINE_LABEL[id] || id;
+
+  function ownerText(o) {
+    if (o.owner_engine) return `Owner: ${engineName(o.owner_engine)}${o.scope ? ` (${o.scope})` : ''}`;
+    if (o.scope) return `Owner: unknown for ${o.scope} (the ownership contract names no single owner yet)`;
+    return 'Owner: not recorded';
+  }
+
+  // The dispatch state in plain words; null when there is nothing to say for this state.
+  function dispatchText(o) {
+    const name = o.owner_engine ? engineName(o.owner_engine) : null;
+    switch (o.dispatch_state) {
+      case 'HELD_OUT':
+        return 'Held out for measurement: never authorized or handed to an engine, so its outcome can be compared with work that is done.';
+      case 'DISPATCHED':
+        return `Handed to ${name || 'its owner'}: queue item ${o.dispatch_ref || '(no reference recorded)'}. Hermes changes nothing; it marks this done from ${name || 'the owner'}'s edit log.`;
+      case 'NEEDS_OWNER_ACTION':
+        return `Waiting on ${name || 'its owner'}: no matching queue item yet. The instruction for ${name || 'the owner'} is in this opportunity's History.`;
+      case 'COMPLETED_BY_OWNER':
+        return `Done by ${name || 'its owner'}: ${o.completed_ref || 'edit reference not recorded'}.`;
+      default:
+        break;
+    }
+    if (o.state === 'AUTHORIZED') {
+      return name
+        ? `Authorized: Hermes hands this to ${name} at its next analysis run.`
+        : 'Authorized, owner unknown: Hermes hands it to no engine until the ownership contract names one.';
+    }
+    if (['DISCOVERED', 'EVIDENCE_VERIFIED', 'PRIORITIZED'].includes(o.state)) {
+      return name
+        ? `Authorize hands this to ${name}.`
+        : 'Owner unknown: authorizing hands it to no engine until the ownership contract names one.';
+    }
+    return null;
+  }
+
+  function dispatchBadge(o) {
+    const known = DISPATCH_BADGE[o.dispatch_state];
+    return known ? badge(known[0], known[1]) : null;
+  }
+
   function oppLine(o) {
+    const words = dispatchText(o);
     return [
-      h('strong', null, o.title), ' ', badge(o.state, o.state === 'PRIORITIZED' ? 'warn' : 'neutral'), h('br'),
+      h('strong', null, o.title), ' ', badge(o.state, o.state === 'PRIORITIZED' ? 'warn' : 'neutral'),
+      dispatchBadge(o) ? [' ', dispatchBadge(o)] : null, h('br'),
       h('span', { class: 'muted' }, `${o.site_id} · ${o.pathway} · priority ${num(o.priority, 2)} · `),
-      h('span', { class: 'muted wrap' }, o.target),
+      h('span', { class: 'muted wrap' }, o.target), h('br'),
+      h('span', { class: 'owner' }, ownerText(o)),
+      words ? [h('br'), h('span', { class: 'dispatch wrap' }, words)] : null,
     ];
   }
 
@@ -731,9 +795,11 @@
         return h('tr', { 'data-opportunity': o.opportunity_id },
           scoreCell('Priority', o.priority),
           rowHead('Opportunity', h('strong', null, o.title), h('br'),
-            h('span', { class: 'muted' }, `${o.site_id} · ${o.code}`), h('br'), h('span', { class: 'muted wrap' }, o.target)),
+            h('span', { class: 'muted' }, `${o.site_id} · ${o.code}`), h('br'), h('span', { class: 'muted wrap' }, o.target),
+            h('br'), h('span', { class: 'owner' }, ownerText(o))),
           td('Pathway', o.pathway),
-          td('State', badge(o.state, o.state === 'PRIORITIZED' ? 'warn' : 'neutral')),
+          td('State', badge(o.state, o.state === 'PRIORITIZED' ? 'warn' : 'neutral'),
+            dispatchBadge(o) ? [' ', dispatchBadge(o)] : null),
           scoreCell('Impact', o.impact), scoreCell('Uncertainty', o.uncertainty), scoreCell('Risk', o.risk),
           scoreCell('Reversibility', o.reversibility),
           h('td', { 'data-label': 'Signal in', class: 'num' }, h('div', { class: 'cell' }, `${o.time_to_signal_days} days`)),
@@ -771,6 +837,9 @@
         ['Target', h('span', { class: 'wrap' }, o.target)],
         ['Pathway / code', `${o.pathway} / ${o.code}`],
         ['State', badge(o.state, 'neutral')],
+        ['Owner', ownerText(o).replace(/^Owner: /, '')],
+        ['Dispatch', dispatchText(o) || `Not handed to any engine (${o.dispatch_state || 'not recorded'}).`],
+        ['Handed over / done', `${fmtTime(o.dispatched_at)} / ${fmtTime(o.completed_at)}`],
         ['Scores', `impact ${num(o.impact, 2)}, uncertainty ${num(o.uncertainty, 2)}, risk ${num(o.risk, 2)}, reversibility ${num(o.reversibility, 2)}, cost ${num(o.cost, 2)}, priority ${num(o.priority, 3)}`],
         ['Time to signal', `${o.time_to_signal_days} days`],
         ['First seen / last seen', `${fmtTime(o.first_seen_at)} / ${fmtTime(o.last_seen_at)}`],
@@ -787,7 +856,9 @@
       h('h4', null, 'History'),
       o.history && o.history.length
         ? h('ol', { class: 'history' }, o.history.map((e) => h('li', null,
-          `${e.from_state || '(new)'} → ${e.to_state} by ${e.actor} at ${fmtTime(e.at)}`,
+          e.from_state && e.from_state === e.to_state
+            ? `${e.to_state}, state unchanged, noted by ${e.actor} at ${fmtTime(e.at)}`
+            : `${e.from_state || '(new)'} → ${e.to_state} by ${e.actor} at ${fmtTime(e.at)}`,
           e.note ? [h('br'), h('span', { class: 'muted' }, e.note)] : null)))
         : muted('No transitions recorded.'),
       h('h4', null, 'Decision'),
