@@ -135,7 +135,10 @@ class AutonomousGrowthWorkflow:
                     and analysis.reused_from_run_id is not None
                 ):
                     execution_skips.append(
-                        {"target": intervention.target, "reason": "HISTORICAL_ANALYSIS_NOT_EXECUTABLE"}
+                        {
+                            "target": intervention.target,
+                            "reason": "HISTORICAL_ANALYSIS_NOT_EXECUTABLE",
+                        }
                     )
                     continue
                 if (

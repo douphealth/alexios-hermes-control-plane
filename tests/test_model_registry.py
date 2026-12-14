@@ -25,5 +25,5 @@ def test_response_adapter_limits_match_configured_reservation() -> None:
             model_output_token_reserve=2048,
         )
     )
-    assert getattr(registry.get("judge").adapter, "max_tokens") == 2048
-    assert getattr(registry.get("implementer").adapter, "max_tokens") == 2048
+    assert registry.get("judge").adapter.max_tokens == 2048
+    assert registry.get("implementer").adapter.max_tokens == 2048

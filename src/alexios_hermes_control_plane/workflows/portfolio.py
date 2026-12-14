@@ -9,6 +9,7 @@ from temporalio.exceptions import ActivityError
 
 with workflow.unsafe.imports_passed_through():
     from alexios_hermes_control_plane.activities.ace_exports import collect_ace_export_evidence
+    from alexios_hermes_control_plane.activities.aeo_exports import collect_aeo_export_evidence
     from alexios_hermes_control_plane.activities.agents import (
         run_judge,
         run_specialist,
@@ -353,6 +354,14 @@ class PortfolioOptimizationWorkflow:
                 retry_policy=RetryPolicy(maximum_attempts=2),
             )
             sources.append(cast(dict[str, Any], ace_result))
+        if workflow.patched("aeo-export-evidence-v1"):
+            aeo_result = await workflow.execute_activity(
+                collect_aeo_export_evidence,
+                args=[config_sites],
+                start_to_close_timeout=timedelta(minutes=3),
+                retry_policy=RetryPolicy(maximum_attempts=2),
+            )
+            sources.append(cast(dict[str, Any], aeo_result))
         evidence: list[dict[str, Any]] = []
         notes: list[str] = []
         errors: list[str] = []

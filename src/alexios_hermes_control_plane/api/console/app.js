@@ -372,6 +372,7 @@
     renderVerified(s);
     renderHealth(s);
     renderSites(s);
+    renderVisibility(s);
     renderOpportunities();
     renderExecution(s);
     renderResults(s);
@@ -627,6 +628,16 @@
 
   function renderHealth(s) {
     fill('health', list(s.integration_health, healthItem, 'No probe yet: integration health is unknown.'));
+  }
+
+  function renderVisibility(s) {
+    fill('ai-visibility', list(s.ai_visibility || [], (item) => {
+      const p = item.payload || {};
+      const summary = item.kind === 'ai_referrals'
+        ? `${metric(p.sessions_observed)} reported AI referral sessions (${p.period_start} to ${p.period_end}); not citations.`
+        : `Search-token blocks: ${Object.keys(p.search_blocks || {}).join(', ') || 'none reported'}. Training/grounding policy: ${Object.keys(p.policy_blocks || {}).join(', ') || 'none reported'}.`;
+      return [h('strong', null, item.site_id), ' ', badge(p.stale || !p.coverage_complete ? 'PARTIAL / STALE' : 'REPORTED', p.stale || !p.coverage_complete ? 'warn' : 'neutral'), h('br'), summary, h('br'), h('span', { class: 'muted' }, p.measure || '')];
+    }, 'AI referral and crawler exports have not been collected yet.'));
   }
 
   // ---- Websites --------------------------------------------------------------------------

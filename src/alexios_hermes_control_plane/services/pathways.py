@@ -41,6 +41,7 @@ MAX_PER_SITE_CODE = 5
 # code: (pathway, uncertainty, risk, reversibility, time_to_signal_days, cost, title)
 PRIORS: dict[str, tuple[str, float, float, float, int, float, str]] = {
     "ROBOTS_BLOCKS_HOMEPAGE": (RECOVERY, 0.1, 0.2, 1.0, 7, 0.1, "robots.txt blocks the homepage"),
+    "AI_CRAWLER_BLOCKED": (RECOVERY, 0.2, 0.3, 1.0, 7, 0.2, "AI search crawler policy blocks"),
     "NO_READABLE_SITEMAP": (RECOVERY, 0.2, 0.1, 1.0, 7, 0.2, "No sitemap could be read"),
     "DECLARED_SITEMAP_ERROR": (RECOVERY, 0.2, 0.1, 1.0, 7, 0.1, "Declared sitemap fails"),
     "URL_ERROR": (RECOVERY, 0.3, 0.2, 1.0, 14, 0.2, "Sitemap URL does not return 200"),
@@ -512,6 +513,26 @@ def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tu
     for site, kinds in sorted(by_site.items()):
         for kind in kinds:
             covered.update((site, code) for code in CODES_BY_KIND.get(kind, ()))
+        ai = kinds.get("ai_crawler_access")
+        if ai:
+            access = ai.get("payload") or {}
+            if access.get("coverage_complete") and not access.get("stale"):
+                covered.add((site, "AI_CRAWLER_BLOCKED"))
+                blocked = access.get("search_blocks") or {}
+                if blocked:
+                    found.append(
+                        _make(
+                            site,
+                            "AI_CRAWLER_BLOCKED",
+                            f"https://{site}/",
+                            evidence_ids=[str(ai["evidence_id"])],
+                            observed={"search_blocks": blocked},
+                            stake=max(float(row["urls"]) for row in blocked.values()),
+                            stake_unit="blocked sitemap URLs (largest individual bot count)",
+                            criteria=[{"check": "approved retrieval bots allowed on intended URLs"}],
+                            reasons=sorted(blocked),
+                        )
+                    )
         pages_item = kinds.get("top_pages") or {}
         pages = {
             str(row.get("page", "")).rstrip("/").lower(): row
