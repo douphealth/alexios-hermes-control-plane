@@ -67,6 +67,42 @@ def interval(values: list[float]) -> dict[str, Any]:
     }
 
 
+def difference(treated: list[float], control: list[float]) -> dict[str, Any]:
+    """mean(treated) - mean(control) with a 90% Welch interval; MIN_N or more needed in each arm.
+
+    Same shape and verdicts as interval(), plus the size of each arm."""
+    nt, nc = len(treated), len(control)
+    sizes = {"n_treated": nt, "n_control": nc}
+    if nt < MIN_N or nc < MIN_N:
+        return {
+            "n": nt + nc,
+            **sizes,
+            "verdict": "INSUFFICIENT_DATA",
+            "mean": None,
+            "low": None,
+            "high": None,
+        }
+    vt = statistics.variance(treated) / nt
+    vc = statistics.variance(control) / nc
+    se = math.sqrt(vt + vc)
+    if se > 0:
+        df = (vt + vc) ** 2 / (vt**2 / (nt - 1) + vc**2 / (nc - 1))
+    else:
+        df = float(nt + nc - 2)
+    mean = statistics.fmean(treated) - statistics.fmean(control)
+    half = _t90(int(df)) * se
+    low, high = mean - half, mean + half
+    verdict = "IMPROVED" if low > 0 else "WORSENED" if high < 0 else "INCONCLUSIVE"
+    return {
+        "n": nt + nc,
+        **sizes,
+        "verdict": verdict,
+        "mean": round(mean, 3),
+        "low": round(low, 3),
+        "high": round(high, 3),
+    }
+
+
 async def report() -> dict[str, Any]:
     connection_pool = await pool()
     execution = await connection_pool.fetch(
