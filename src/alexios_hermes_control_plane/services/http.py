@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 
 import httpx
 
+from alexios_hermes_control_plane.services.safe_http import PinnedPublicTransport
+
 _clients: dict[tuple[int, str], httpx.AsyncClient] = {}
 
 _USER_AGENT = "AHCP/0.5 (+https://github.com/douphealth/alexios-hermes-control-plane)"
@@ -17,7 +19,10 @@ def shared_client(purpose: str, *, timeout: float = 30.0) -> httpx.AsyncClient:
     key = (id(asyncio.get_running_loop()), purpose)
     client = _clients.get(key)
     if client is None or client.is_closed:
+        public_probe = purpose in {"technical-probe", "public-pages", "mission-probe"}
         client = httpx.AsyncClient(
+            transport=PinnedPublicTransport() if public_probe else None,
+            trust_env=not public_probe,
             timeout=timeout,
             follow_redirects=False,
             headers={"User-Agent": _USER_AGENT},

@@ -6,18 +6,15 @@ Every hop of a fetch is checked before it is sent:
   WordPress registries' public and base URLs) or an explicitly allowed one;
 * every address the host resolves to is globally routable: loopback, private, link-local
   (169.254.0.0/16, cloud metadata), CGNAT, multicast and reserved ranges are refused.
-Redirects are followed by hand, each hop re-checked; after connecting, the peer address the
-socket actually reached is checked again, which defeats DNS rebinding between the lookup and the
-connection. Bodies are streamed and capped: nothing larger than `max_bytes` is held in memory.
-
-When outbound traffic goes through an HTTP(S) proxy (HTTPS_PROXY), name resolution and the peer
-address belong to the proxy; the host allowlist still applies and the proxy is the egress control.
+Redirects are followed by hand, each hop re-checked. Public probe clients also use
+PinnedPublicTransport: DNS answers are validated immediately before connecting to a numeric
+address, with the original Host and TLS server name preserved. Ambient proxies are disabled.
+Bodies are streamed and capped: nothing larger than `max_bytes` is held in memory.
 """
 
 import asyncio
 import ipaddress
 import json
-import os
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
@@ -95,10 +92,6 @@ def _blocked_address(address: str) -> bool:
     return not ip.is_global or ip.is_multicast or ip.is_reserved
 
 
-def _proxied() -> bool:
-    return any(os.environ.get(name) for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY"))
-
-
 Resolver = Callable[[str, int], Awaitable[list[str]]]
 
 
@@ -143,20 +136,70 @@ async def check_url(url: str, allowed_hosts: frozenset[str]) -> None:
         )
     if host not in allowed_hosts:
         raise OutboundRefused("HOST_NOT_REGISTERED", url)
-    if _proxied():
-        return
+    await _public_addresses(host, DEFAULT_PORTS[parts.scheme], url)
+
+
+async def _public_addresses(host: str, port: int, url: str) -> list[str]:
     try:
-        addresses = await _resolve(host, DEFAULT_PORTS[parts.scheme])
+        answers = await _resolve(host, port)
     except OSError as exc:
         raise OutboundRefused("DNS_FAILED", url) from exc
-    if not addresses or any(_blocked_address(a) for a in addresses):
-        raise OutboundRefused("PRIVATE_ADDRESS", url)
+    try:
+        addresses = [str(ipaddress.ip_address(answer)) for answer in answers]
+        if not addresses or any(_blocked_address(address) for address in addresses):
+            raise OutboundRefused("PRIVATE_ADDRESS", url)
+    except ValueError as exc:
+        raise OutboundRefused("INVALID_DNS_ANSWER", url) from exc
+    return list(dict.fromkeys(addresses))
+
+
+class PinnedPublicTransport(httpx.AsyncBaseTransport):
+    """Connect only to a checked numeric IP, preserving Host and TLS certificate checks.
+
+    Each underlying connection is used once, so a connection to a shared IP can never be
+    reused with a different logical hostname. The injected transport is for hermetic tests.
+    """
+
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._transport = transport or httpx.AsyncHTTPTransport(
+            trust_env=False,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=0),
+            retries=0,
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        host = request.url.host
+        if request.method != "GET" or request.url.scheme not in DEFAULT_PORTS:
+            raise OutboundRefused("PUBLIC_GET_ONLY", url)
+        if request.url.port not in (None, DEFAULT_PORTS[request.url.scheme]):
+            raise OutboundRefused("PORT_NOT_ALLOWED", url)
+        addresses = await _public_addresses(host, DEFAULT_PORTS[request.url.scheme], url)
+        headers = httpx.Headers(request.headers)
+        for name in ("authorization", "proxy-authorization", "cookie"):
+            headers.pop(name, None)
+        headers["Host"] = request.url.netloc.decode("ascii")
+        last_error: httpx.RequestError | None = None
+        for address in addresses:
+            pinned = httpx.Request(
+                "GET",
+                request.url.copy_with(host=address),
+                headers=headers,
+                extensions={**request.extensions, "sni_hostname": host},
+            )
+            try:
+                return await self._transport.handle_async_request(pinned)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_error = exc
+        assert last_error is not None
+        raise last_error
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()
 
 
 def _peer_problem(response: httpx.Response) -> bool:
     """True when the connected socket reached a non-global address (DNS rebinding)."""
-    if _proxied():
-        return False
     stream = response.extensions.get("network_stream")
     get_extra = getattr(stream, "get_extra_info", None)
     if get_extra is None:

@@ -112,3 +112,39 @@ def test_peer_address_after_connecting_is_checked() -> None:
 
     response = httpx.Response(200, extensions={"network_stream": Stream()})
     assert safe_http._peer_problem(response)
+
+async def test_pinned_transport_keeps_host_and_rejects_rebinding() -> None:
+    seen: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (request.url.host, request.headers["Host"], request.extensions["sni_hostname"])
+        )
+        assert "authorization" not in request.headers
+        assert "cookie" not in request.headers
+        return httpx.Response(200, text="ok")
+
+    transport = safe_http.PinnedPublicTransport(httpx.MockTransport(handler))
+    async with httpx.AsyncClient(transport=transport, trust_env=False) as c:
+        result = await safe_http.fetch(
+            c,
+            "https://gearuptofit.com/",
+            allowed_hosts=HOSTS,
+            max_bytes=100,
+            headers={"Authorization": "Bearer test", "Cookie": "x=y"},
+        )
+        assert result.status == 200
+        assert seen == [("93.184.215.14", "gearuptofit.com", "gearuptofit.com")]
+        calls = 0
+
+        async def rebind(host: str, port: int) -> list[str]:
+            nonlocal calls
+            calls += 1
+            return ["93.184.215.14"] if calls == 1 else ["127.0.0.1"]
+
+        safe_http.set_resolver(rebind)
+        with pytest.raises(safe_http.OutboundRefused, match="PRIVATE_ADDRESS"):
+            await safe_http.fetch(
+                c, "https://gearuptofit.com/", allowed_hosts=HOSTS, max_bytes=100
+            )
+        assert len(seen) == 1

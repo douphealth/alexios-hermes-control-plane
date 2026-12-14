@@ -573,7 +573,9 @@ def detect(
         if pages_item:
             found += _growth(site, pages_item)
     unique = {
-        item["opportunity_id"]: item for item in found if site_key(item["target"]) == item["site_id"]
+        item["opportunity_id"]: item
+        for item in found
+        if site_key(item["target"]) == item["site_id"]
     }
     return sorted(unique.values(), key=lambda o: (-o["priority"], o["opportunity_id"])), covered
 

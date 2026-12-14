@@ -96,3 +96,14 @@ async def test_operator_trigger_runs_current_interval_once(env: WorkflowEnvironm
     assert all(a.workflow_id.startswith("autonomous-growth-") for a in started)
     # The run is still pending (no worker), so a second trigger must not start another.
     assert await sched.trigger_current_interval(env.client, config) is False
+
+def test_measurement_can_run_with_growth_writes_disabled() -> None:
+    config = settings(
+        autonomous_growth_enabled=False,
+        autonomous_growth_mode="PRODUCTION_APPROVED",
+        allow_production_writes=False,
+        autonomous_measurement_enabled=True,
+    )
+    desired = {d.schedule_id: d.schedule for d in sched.desired_schedules(config)}
+    assert desired[sched.GROWTH_SCHEDULE_ID].state.paused is True
+    assert desired[sched.MEASUREMENT_SCHEDULE_ID].state.paused is False
