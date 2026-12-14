@@ -11,9 +11,8 @@ import json
 from typing import Any
 from uuid import uuid4
 
-from alexios_hermes_control_plane.services.missions import queue
-
 from alexios_hermes_control_plane.db import pool
+from alexios_hermes_control_plane.services.missions import queue
 
 TRANSITIONS: dict[str, frozenset[str]] = {
     "DISCOVERED": frozenset({"EVIDENCE_VERIFIED", "REJECTED", "SUPERSEDED"}),

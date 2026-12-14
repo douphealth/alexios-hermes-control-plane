@@ -529,7 +529,9 @@ def detect(evidence: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[tu
                             observed={"search_blocks": blocked},
                             stake=max(float(row["urls"]) for row in blocked.values()),
                             stake_unit="blocked sitemap URLs (largest individual bot count)",
-                            criteria=[{"check": "approved retrieval bots allowed on intended URLs"}],
+                            criteria=[
+                                {"check": "approved retrieval bots allowed on intended URLs"}
+                            ],
                             reasons=sorted(blocked),
                         )
                     )

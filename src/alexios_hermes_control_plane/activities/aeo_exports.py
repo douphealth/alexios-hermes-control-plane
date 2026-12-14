@@ -269,7 +269,9 @@ async def collect_aeo_export_evidence(sites: list[dict[str, str]]) -> dict[str, 
     client = shared_client("aeo-exports", timeout=30.0)
     token = settings.coordination_token
     try:
-        code, body = await _fetch(client, f"https://api.github.com/repos/{repo}/commits/main", token)
+        code, body = await _fetch(
+            client, f"https://api.github.com/repos/{repo}/commits/main", token
+        )
         commit = str(_decode(body).get("sha", "")) if code == 200 else ""
     except (httpx.HTTPError, ValueError):
         commit = ""
