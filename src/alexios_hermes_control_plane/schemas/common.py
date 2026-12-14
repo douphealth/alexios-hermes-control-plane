@@ -1,12 +1,29 @@
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+def _omit_when_none(data: Any, *keys: str) -> Any:
+    """Optional fields added later are left out of dumps while unset, so stored payloads keep the
+    shape older code validates (StrictModel rejects unknown keys)."""
+    if isinstance(data, dict):
+        for key in keys:
+            if data.get(key) is None:
+                data.pop(key, None)
+    return data
 
 
 class RunMode(StrEnum):
@@ -52,6 +69,13 @@ class Finding(StrictModel):
     evidence_ids: list[str] = Field(default_factory=list)
     recommended_action: str
     verification: Literal["GROUNDED", "PARTIAL", "UNGROUNDED", "UNVERIFIED"] = "UNVERIFIED"
+    # Set only by the control plane on a finding carried forward from an earlier run's analysis
+    # (per-site analysis). Not part of the model's output schema; omitted from dumps when unset.
+    reused_from_run_id: SkipJsonSchema[str | None] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> Any:
+        return _omit_when_none(handler(self), "reused_from_run_id")
 
 
 class InterventionFeedbackItem(StrictModel):
@@ -165,3 +189,28 @@ class PortfolioRunResult(StrictModel):
     # Present only when a run skipped model calls (no evidence, or an identical earlier analysis).
     reused_from_run_id: str | None = None
     notes: list[str] = Field(default_factory=list, max_length=10)
+    # Present only when per-site analysis carried some sites' findings forward.
+    site_analysis: "SiteAnalysis | None" = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> Any:
+        return _omit_when_none(handler(self), "site_analysis")
+
+
+class CarriedSite(StrictModel):
+    site_id: str
+    reused_from_run_id: str
+    findings_carried: int = Field(default=0, ge=0)
+    findings_dropped: int = Field(default=0, ge=0)
+
+
+class SiteAnalysis(StrictModel):
+    """Which sites the models re-analysed in this run (their evidence changed materially since
+    their own latest original analysis) and which carried their findings forward instead."""
+
+    fresh_sites: list[str] = Field(default_factory=list)
+    carried_sites: list[CarriedSite] = Field(default_factory=list)
+    reasons: dict[str, list[str]] = Field(default_factory=dict)
+
+
+PortfolioRunResult.model_rebuild()

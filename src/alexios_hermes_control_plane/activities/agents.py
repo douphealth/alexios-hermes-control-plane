@@ -153,10 +153,12 @@ def _not_invoked(agent: str) -> dict[str, Any]:
 
 
 def _force_unverified(output: SpecialistOutput) -> SpecialistOutput:
-    """Specialists may propose findings, but only the independent verifier can ground them."""
+    """Specialists may propose findings, but only the independent verifier can ground them, and
+    only the control plane labels a finding as carried forward from an earlier run."""
     copied = output.model_copy(deep=True)
     copied.findings = [
-        finding.model_copy(update={"verification": "UNVERIFIED"}) for finding in copied.findings
+        finding.model_copy(update={"verification": "UNVERIFIED", "reused_from_run_id": None})
+        for finding in copied.findings
     ]
     return copied
 

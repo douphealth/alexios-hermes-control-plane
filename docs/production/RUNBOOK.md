@@ -53,6 +53,7 @@ key even if it is compromised.
 | `INDEX_ENGINE_URL`, `INDEX_ENGINE_READ_TOKEN` | Index Engine read-only evidence (the GET-only `READ_TOKEN`, never `ENGINE_TOKEN`) |
 | `MODEL_PRICING_JSON`, `MODEL_DAILY_BUDGET_USD` | Cost accounting and a daily cap (the cap requires prices) |
 | `ANALYSIS_REUSE_MAX_AGE_HOURS` | Reuse an identical earlier analysis (default 20; 0 disables) |
+| `ANALYSIS_MATERIALITY_MAX_AGE_HOURS`, `ANALYSIS_PER_SITE_ENABLED` | Reuse an analysis whose evidence changed only immaterially (default 72; 0 disables), and re-analyse only the sites whose own evidence changed, carrying the other sites' findings forward (default true; the run's `site_analysis` and notes say which) |
 | `AUTONOMOUS_GROWTH_ENABLED`, `AUTONOMOUS_GROWTH_MODE`, `AUTONOMOUS_GROWTH_INTERVAL_HOURS`, `AUTONOMOUS_MEASUREMENT_HOUR_UTC` | Schedules. Disabled or unsafe settings pause them |
 | `WORDPRESS_SITES_JSON`, `WORDPRESS_STAGING_SITES_JSON` | Production and staging registries (staging hosts must differ from public hosts) |
 | `ALLOW_PRODUCTION_WRITES` | Hard gate. Production writes also need a per-site authorization (section 5) |
