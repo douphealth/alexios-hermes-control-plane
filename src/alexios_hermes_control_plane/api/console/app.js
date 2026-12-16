@@ -67,9 +67,42 @@
     return el;
   }
 
+  // Text inputs under `el` keyed by their label's text; a label used twice is ambiguous and skipped.
+  function labelledInputs(el) {
+    const byLabel = new Map();
+    for (const input of el.querySelectorAll('input[type="text"]')) {
+      const label = input.id ? el.querySelector(`label[for="${input.id}"]`) : null;
+      if (!label) continue;
+      const key = label.textContent;
+      byLabel.set(key, byLabel.has(key) ? null : input);
+    }
+    return byLabel;
+  }
+
+  // A re-render (a refresh queued behind another one, for instance) must not lose a reason the
+  // operator is typing: drafts are carried over by label, with focus and caret.
   function fill(id, ...children) {
     const el = $(id);
+    const drafts = [];
+    for (const [key, input] of labelledInputs(el)) {
+      if (input && input.value) {
+        drafts.push({ key, value: input.value, focused: document.activeElement === input,
+          caret: [input.selectionStart, input.selectionEnd] });
+      }
+    }
     el.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
+    if (drafts.length) {
+      const fresh = labelledInputs(el);
+      for (const draft of drafts) {
+        const input = fresh.get(draft.key);
+        if (!input) continue;
+        input.value = draft.value;
+        if (draft.focused) {
+          input.focus();
+          input.setSelectionRange(...draft.caret);
+        }
+      }
+    }
     return el;
   }
 
@@ -579,6 +612,9 @@
     announce('Working…');
     try {
       const message = await work();
+      // Done: its reason is spent, so the re-render must not carry it into the next form.
+      const form = button.closest('form');
+      if (form) form.querySelectorAll('input[type="text"]').forEach((input) => { input.value = ''; });
       announce(message);
       await refresh(false);
     } catch (err) {
