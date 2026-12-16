@@ -253,7 +253,12 @@ async function run(viewport) {
       await page.click(`${tools} button:has-text("Pause site")`);
       await status(page, 'tools.fixture.example is paused');
       await contains(page, tools, 'pause drill');
+      // A reason being typed survives a re-render (a refresh queued behind another one).
       await page.fill(`${tools} input`, `[e2e ${viewport}] pause drill over`);
+      await page.click('#refresh');
+      await status(page, 'Refreshed.');
+      assert(await page.inputValue(`${tools} input`) === `[e2e ${viewport}] pause drill over`,
+        'a reason being typed was lost on refresh');
       await page.click(`${tools} button:has-text("Unpause site")`);
       await status(page, 'no longer paused');
       await contains(page, tools, 'NOT PAUSED', 'pause drill over');
