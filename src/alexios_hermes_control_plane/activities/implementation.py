@@ -1,8 +1,9 @@
 import hashlib
 import json
-from typing import Any
+from typing import Any, NoReturn
 
 from temporalio import activity
+from temporalio.exceptions import ApplicationError
 
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.models.registry import ModelRegistry
@@ -12,6 +13,8 @@ from alexios_hermes_control_plane.schemas.execution import (
     WordPressMutation,
     WordPressSnapshot,
 )
+from alexios_hermes_control_plane.services import inference
+from alexios_hermes_control_plane.services.identity import same_resource
 
 _IMPLEMENTER_SYSTEM = """You are the guarded WordPress implementer for an autonomous
 organic-growth system. Create the smallest high-confidence change that implements the approved
@@ -40,11 +43,18 @@ def _deterministic_mutation_id(mutation: WordPressMutation) -> str:
 
 def _is_noop(mutation: WordPressMutation, snapshot: WordPressSnapshot) -> bool:
     current = (
-        snapshot.title_raw
-        if mutation.mutation_type.value == "TITLE"
-        else snapshot.content_raw
+        snapshot.title_raw if mutation.mutation_type.value == "TITLE" else snapshot.content_raw
     )
     return mutation.value.strip() == current.strip()
+
+
+_CONTROL_FIELDS = {"finding_ids", "production_eligible", "grounding"}
+_SNAPSHOT_CONTROL_FIELDS = {"title_sha256", "content_sha256", "mode", "public_signals"}
+
+
+def _reject(reason: str) -> NoReturn:
+    """Deterministic plan violations are not retried: another model call would not be safer."""
+    raise ApplicationError(reason, type="PLAN_REJECTED", non_retryable=True)
 
 
 @activity.defn
@@ -53,12 +63,16 @@ async def run_implementer(
 ) -> dict[str, Any]:
     intervention = Intervention.model_validate(intervention_payload)
     snapshot = WordPressSnapshot.model_validate(snapshot_payload)
-    registry = ModelRegistry(get_settings())
-    target = registry.get("implementer")
+    ModelRegistry.shared(get_settings()).get("implementer")
+    allowed_evidence = set(intervention.evidence_ids)
+    if not allowed_evidence:
+        # Decided before any model call: nothing may be implemented from unevidenced work.
+        _reject("Intervention has no evidence; nothing may be implemented from it")
     user = json.dumps(
         {
-            "intervention": intervention.model_dump(mode="json"),
-            "snapshot": snapshot.model_dump(mode="json"),
+            # Grounding metadata and version hashes are for the control plane, not the model.
+            "intervention": intervention.model_dump(mode="json", exclude=_CONTROL_FIELDS),
+            "snapshot": snapshot.model_dump(mode="json", exclude=_SNAPSHOT_CONTROL_FIELDS),
             "constraints": {
                 "site_id": snapshot.site_id,
                 "post_id": snapshot.post_id,
@@ -69,25 +83,32 @@ async def run_implementer(
         },
         separators=(",", ":"),
     )
-    invocation = await target.adapter.invoke_structured(
-        model=target.model,
-        system=_IMPLEMENTER_SYSTEM,
-        user=user,
-        response_model=ImplementationPlan,
-        prompt_cache_key="ahcp:implementer:v1",
-    )
-    plan = ImplementationPlan.model_validate(invocation.output)
-    allowed_evidence = set(intervention.evidence_ids)
+    try:
+        outcome = await inference.invoke(
+            "implementer",
+            system=_IMPLEMENTER_SYSTEM,
+            user=user,
+            response_model=ImplementationPlan,
+            prompt_cache_key="ahcp:implementer:v1",
+        )
+    except inference.InferenceRefused as exc:
+        raise ApplicationError(
+            f"INFERENCE_REFUSED: {exc.reason}", type="InferenceRefused", non_retryable=True
+        ) from exc
+    plan = outcome.output
     normalized_mutations: list[WordPressMutation] = []
     for mutation in plan.mutations:
         if mutation.site_id != snapshot.site_id:
-            raise ValueError("Implementer changed the target site")
+            _reject("Implementer changed the target site")
         if mutation.post_id != snapshot.post_id:
-            raise ValueError("Implementer changed the target post")
-        if mutation.target_url.rstrip("/") != intervention.target.rstrip("/"):
-            raise ValueError("Implementer changed the approved target URL")
+            _reject("Implementer changed the target post")
+        if not same_resource(mutation.target_url, intervention.target):
+            _reject("Implementer changed the approved target URL")
         if not set(mutation.evidence_ids).issubset(allowed_evidence):
-            raise ValueError("Implementer referenced evidence outside the approved intervention")
+            _reject("Implementer referenced evidence outside the approved intervention")
+        if not mutation.evidence_ids:
+            # The mutation executes the intervention, so it carries the intervention's evidence.
+            mutation = mutation.model_copy(update={"evidence_ids": sorted(allowed_evidence)})
         if _is_noop(mutation, snapshot):
             continue
         normalized_mutations.append(
@@ -98,11 +119,6 @@ async def run_implementer(
         "plan": plan.model_dump(mode="json"),
         "telemetry": {
             "agent": "implementer",
-            "model": target.model,
-            "provider_request_id": invocation.provider_request_id,
-            "latency_ms": invocation.latency_ms,
-            "input_tokens": invocation.input_tokens,
-            "output_tokens": invocation.output_tokens,
-            "total_tokens": invocation.total_tokens,
+            **outcome.telemetry(),
         },
     }

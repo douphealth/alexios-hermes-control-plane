@@ -14,6 +14,7 @@ from alexios_hermes_control_plane.prompts.portfolio_context import (
     OPERATING_RULES,
     load_portfolio_sites,
 )
+from alexios_hermes_control_plane.services.capabilities import unavailable_summary
 
 
 @activity.defn
@@ -28,11 +29,14 @@ async def load_context_config(request_sites: list[str]) -> dict[str, Any]:
     return {
         "sites": sites,
         "operating_rules": list(OPERATING_RULES),
+        # Evidence sources this deployment cannot read; the models are told, so absence of data
+        # from them is never read as "nothing to find".
+        "unavailable": unavailable_summary(settings),
     }
 
 
 @activity.defn
 async def registry_configured_roles() -> list[str]:
     """Which model roles currently have credentials/endpoints configured."""
-    registry = ModelRegistry(get_settings())
+    registry = ModelRegistry.shared(get_settings())
     return sorted(registry.configured_roles())

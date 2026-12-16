@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from alexios_hermes_control_plane.services.http import borrowed_client
 from alexios_hermes_control_plane.services.verifier_normalization import normalize_verifier_value
 
 from .base import Invocation, ModelAdapter
@@ -26,6 +27,8 @@ class OpenAICompatibleAdapter[T: BaseModel](ModelAdapter[T]):
         self.api_key = api_key
         self.timeout = timeout
         self.max_tokens = max_tokens
+        # One schema-repair retry may follow an invalid answer: budgets reserve for both calls.
+        self.calls_per_invoke = 2
         self.reasoning_effort = reasoning_effort
 
     async def invoke_structured(
@@ -62,7 +65,7 @@ class OpenAICompatibleAdapter[T: BaseModel](ModelAdapter[T]):
             "Content-Type": "application/json",
         }
         started = monotonic()
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with borrowed_client(f"model:{self.base_url}", timeout=self.timeout) as client:
             data, request_id, usage = await self._post(client, headers, payload)
             message = _assistant_message(data)
             try:
@@ -100,6 +103,8 @@ class OpenAICompatibleAdapter[T: BaseModel](ModelAdapter[T]):
             input_tokens=_int_or_none(usage.get("prompt_tokens")),
             output_tokens=_int_or_none(usage.get("completion_tokens")),
             total_tokens=_int_or_none(usage.get("total_tokens")),
+            cached_input_tokens=_int_or_none(usage.get("cached_tokens")),
+            cache_write_tokens=_int_or_none(usage.get("cache_write_tokens")),
         )
 
     async def _post(
@@ -116,7 +121,13 @@ class OpenAICompatibleAdapter[T: BaseModel](ModelAdapter[T]):
         if not isinstance(data, dict):
             raise ValueError("Provider returned a non-object response")
         raw_usage = data.get("usage")
-        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        # CompletionUsage.prompt_tokens_details.{cached_tokens, cache_write_tokens} (openai SDK).
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            for key in ("cached_tokens", "cache_write_tokens"):
+                if _int_or_none(details.get(key)) is not None:
+                    usage[key] = details[key]
         return data, response.headers.get("x-request-id"), usage
 
 
@@ -165,17 +176,12 @@ def _validate_schema_value[T: BaseModel](value: object, response_model: type[T])
             raise strict_error from normalization_error
 
 
-def _parse_structured_message[T: BaseModel](
-    message: dict[str, Any], response_model: type[T]
-) -> T:
+def _parse_structured_message[T: BaseModel](message: dict[str, Any], response_model: type[T]) -> T:
     """Accept final/reasoning JSON when it can be canonicalized to the required schema."""
     candidates = _message_candidates(message)
     if not candidates:
         fields = sorted(str(key) for key in message)
-        raise ValueError(
-            "Provider returned no usable structured text; "
-            f"assistant fields={fields}"
-        )
+        raise ValueError(f"Provider returned no usable structured text; assistant fields={fields}")
 
     last_error: ValidationError | None = None
     for candidate in candidates:
@@ -211,7 +217,13 @@ def _parse_structured_message[T: BaseModel](
 
 def _sum_usage(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
     totals: dict[str, Any] = {}
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+    for key in (
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+    ):
         left = first.get(key)
         right = second.get(key)
         if isinstance(left, int) or isinstance(right, int):
@@ -222,4 +234,4 @@ def _sum_usage(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
 
 
 def _int_or_none(value: object) -> int | None:
-    return value if isinstance(value, int) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None

@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Hermes operator console</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/console/app.css">
+<script src="/console/app.js" defer></script>
+</head>
+<body>
+<header class="masthead">
+  <h1>Hermes operator console</h1>
+  <div id="who" class="who" hidden>
+    <p>Signed in as <strong id="who-name"></strong> <span id="who-scopes" class="muted"></span></p>
+    <button id="sign-out" type="button" class="secondary">Sign out</button>
+  </div>
+</header>
+
+<noscript><p class="notice">This console needs JavaScript. The API remains available with a bearer token.</p></noscript>
+
+<main id="signin-view" class="signin">
+  <h2>Sign in</h2>
+  <p>Paste an API token. The server checks it once and keeps a 12-hour session; the token is not stored in the browser.</p>
+  <form id="signin-form" class="stack" method="post" action="/console/session">
+    <label for="token">API token</label>
+    <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required maxlength="512">
+    <button type="submit">Sign in</button>
+  </form>
+  <p id="signin-status" class="status" role="status" aria-live="polite"></p>
+</main>
+
+<main id="app-view" hidden>
+  <div class="toolbar">
+    <p>Data as of <time id="generated-at">not loaded yet</time></p>
+    <button id="refresh" type="button">Refresh</button>
+  </div>
+  <p id="action-status" class="status" role="status" aria-live="polite"></p>
+
+  <div id="tabs" class="tabs" role="tablist" aria-label="Workspaces">
+    <button type="button" role="tab" id="tab-command" aria-controls="panel-command" aria-selected="true">Command Center</button>
+    <button type="button" role="tab" id="tab-websites" aria-controls="panel-websites" aria-selected="false" tabindex="-1">Websites</button>
+    <button type="button" role="tab" id="tab-intel" aria-controls="panel-intel" aria-selected="false" tabindex="-1">Intelligence &amp; Opportunities</button>
+    <button type="button" role="tab" id="tab-exec" aria-controls="panel-exec" aria-selected="false" tabindex="-1">Execution &amp; Decisions</button>
+    <button type="button" role="tab" id="tab-results" aria-controls="panel-results" aria-selected="false" tabindex="-1">Results &amp; Learning</button>
+  </div>
+
+  <section id="panel-command" class="panel" role="tabpanel" aria-labelledby="tab-command" tabindex="0">
+    <h2>Command Center</h2>
+    <div class="grid">
+      <section class="card span-2" aria-labelledby="h-blockers">
+        <h3 id="h-blockers">Blockers</h3>
+        <div id="blockers"></div>
+      </section>
+      <section class="card span-2" aria-labelledby="h-running">
+        <h3 id="h-running">Running now</h3>
+        <div id="running"></div>
+      </section>
+      <section class="card" aria-labelledby="h-kill">
+        <h3 id="h-kill">Global kill switch</h3>
+        <div id="kill-switch"></div>
+      </section>
+      <section class="card" aria-labelledby="h-spend">
+        <h3 id="h-spend">Model spend today (UTC)</h3>
+        <div id="spend"></div>
+      </section>
+      <section class="card span-2" aria-labelledby="h-approvals">
+        <h3 id="h-approvals">Pending approvals</h3>
+        <div id="approvals"></div>
+      </section>
+      <section class="card span-2" aria-labelledby="h-missions">
+        <h3 id="h-missions">Top missions</h3>
+        <div id="missions"></div>
+      </section>
+      <section class="card" aria-labelledby="h-verified">
+        <h3 id="h-verified">Verified results</h3>
+        <div id="verified"></div>
+      </section>
+      <section class="card" aria-labelledby="h-health">
+        <h3 id="h-health">Integration health</h3>
+        <div id="health"></div>
+      </section>
+    </div>
+  </section>
+
+  <section id="panel-websites" class="panel" role="tabpanel" aria-labelledby="tab-websites" tabindex="0" hidden>
+    <h2>Websites</h2>
+    <p class="muted">Sites named by any record: control flags, write intents, integration probes or opportunities.</p>
+    <div id="sites"></div>
+  </section>
+
+  <section id="panel-intel" class="panel" role="tabpanel" aria-labelledby="tab-intel" tabindex="0" hidden>
+    <h2>Intelligence &amp; Opportunities</h2>
+    <form id="opp-filter" class="filters">
+      <div class="field">
+        <label for="opp-state">State</label>
+        <select id="opp-state">
+          <option value="OPEN">Open (not yet executed)</option>
+          <option value="">All states</option>
+          <option value="DISCOVERED">DISCOVERED</option>
+          <option value="EVIDENCE_VERIFIED">EVIDENCE_VERIFIED</option>
+          <option value="PRIORITIZED">PRIORITIZED</option>
+          <option value="AUTHORIZED">AUTHORIZED</option>
+          <option value="EXECUTING">EXECUTING</option>
+          <option value="VALIDATED">VALIDATED</option>
+          <option value="MEASURING">MEASURING</option>
+          <option value="LEARNED">LEARNED</option>
+          <option value="REJECTED">REJECTED</option>
+          <option value="SUPERSEDED">SUPERSEDED</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="opp-pathway">Pathway</label>
+        <select id="opp-pathway">
+          <option value="">All pathways</option>
+          <option value="RECOVERY">RECOVERY</option>
+          <option value="GROWTH">GROWTH</option>
+          <option value="MONETIZATION">MONETIZATION</option>
+        </select>
+      </div>
+    </form>
+    <div id="opportunities"></div>
+    <section id="opp-detail" class="card detail" aria-labelledby="opp-detail-title" tabindex="-1" hidden></section>
+  </section>
+
+  <section id="panel-exec" class="panel" role="tabpanel" aria-labelledby="tab-exec" tabindex="0" hidden>
+    <h2>Execution &amp; Decisions</h2>
+    <div class="grid">
+      <section class="card" aria-labelledby="h-flags">
+        <h3 id="h-flags">Control flags</h3>
+        <div id="flags"></div>
+      </section>
+      <section class="card" aria-labelledby="h-auth">
+        <h3 id="h-auth">Production authorizations</h3>
+        <div id="authorizations"></div>
+      </section>
+      <section class="card span-2" aria-labelledby="h-writes">
+        <h3 id="h-writes">Write intents</h3>
+        <div id="writes"></div>
+      </section>
+    </div>
+  </section>
+
+  <section id="panel-results" class="panel" role="tabpanel" aria-labelledby="tab-results" tabindex="0" hidden>
+    <h2>Results &amp; Learning</h2>
+    <div class="grid">
+      <section class="card span-2" aria-labelledby="h-windows">
+        <h3 id="h-windows">Measured windows (7, 14, 28 days)</h3>
+        <div id="windows"></div>
+      </section>
+      <section class="card span-2" aria-labelledby="h-learning">
+        <h3 id="h-learning">What worked (by intervention, site, opportunity)</h3>
+        <div id="learning"></div>
+      </section>
+      <section class="card span-2" aria-labelledby="h-did">
+        <h3 id="h-did">Which changes move organic traffic (matched controls)</h3>
+        <div id="did"></div>
+      </section>
+      <section class="card span-2" aria-labelledby="h-calibration">
+        <h3 id="h-calibration">Calibration of pathway priorities</h3>
+        <div id="calibration"></div>
+      </section>
+      <section class="card" aria-labelledby="h-inference">
+        <h3 id="h-inference">Inference today (UTC)</h3>
+        <div id="inference"></div>
+      </section>
+      <section class="card" aria-labelledby="h-runs">
+        <h3 id="h-runs">Recent runs</h3>
+        <div id="runs"></div>
+      </section>
+    </div>
+  </section>
+</main>
+</body>
+</html>

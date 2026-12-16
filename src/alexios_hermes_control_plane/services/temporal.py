@@ -32,6 +32,12 @@ class TemporalClientManager:
 _client_manager = TemporalClientManager()
 
 
+async def temporal_ready(settings: Settings) -> bool:
+    """Readiness probe: the frontend answers a health check."""
+    client = await _client_manager.get(settings)
+    return bool(await client.service_client.check_health())
+
+
 class WorkflowService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings

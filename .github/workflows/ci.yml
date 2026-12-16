@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, "claude/**"]
   pull_request:
 
 permissions:
@@ -13,16 +13,104 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:1.0.0-pg16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ahcp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ahcp_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      AHCP_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ahcp_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: '3.12'
+          python-version: "3.12"
           cache: pip
-      - run: python -m pip install --upgrade pip
-      - run: pip install -e '.[dev]'
+          cache-dependency-path: requirements/dev.lock
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements/dev.lock
+          python -m pip install --no-deps -e .
+          python -m pip check
       - run: ruff check .
+      - run: ruff format --check .
       - run: mypy src
-      - run: pytest -q
-      - run: docker compose config --quiet
+      - name: Migrations apply cleanly and re-run as a no-op
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ahcp_migrate_test
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -c "CREATE DATABASE ahcp_migrate_test"
+          ahcp-migrate | tee first.log
+          ahcp-migrate | tee second.log
+          grep -q "001_initial.sql" first.log
+          grep -q "none pending" second.log
+      - name: Tests (PostgreSQL, Temporal time-skipping and dev servers)
+        run: pytest -q -p no:cacheprovider
+      - name: Database-backed tests ran (not skipped)
+        run: |
+          pytest -q -p no:cacheprovider -rs tests/test_write_safety.py tests/test_api_security.py \
+            | tee db-tests.log
+          ! grep -q "AHCP_TEST_DATABASE_URL is not set" db-tests.log
+      - name: Backup and restore drill (pg_dump -Fc, pg_restore, migrate, table digests)
+        run: python scripts/backup_restore_check.py postgresql://postgres:postgres@localhost:5432/postgres
+      - name: Compose files resolve (dummy secret, nothing started) and refuse a missing one
+        env:
+          TEMPORAL_DB_PASSWORD: ci-config-check-only
+        run: |
+          docker compose config --quiet
+          docker compose --profile legacy-temporal --profile tools config --quiet
+          if env -u TEMPORAL_DB_PASSWORD docker compose config --quiet 2>missing.log; then
+            echo "compose accepted a missing TEMPORAL_DB_PASSWORD"; exit 1
+          fi
+          grep -q "TEMPORAL_DB_PASSWORD must be set" missing.log
+          bash -n scripts/smoke_temporal_postgres.sh
+      - name: Image builds from the hash-locked runtime lock
+        run: docker build -t ahcp:ci .
+
+  console-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:1.0.0-pg16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ahcp_console
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ahcp_console"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      CONSOLE_E2E_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ahcp_console
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements/dev.lock
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements/dev.lock
+          python -m pip install --no-deps -e .
+          python -m pip check
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+      - name: Operator console end-to-end (desktop 1280x800 and iPhone 13)
+        env:
+          CONSOLE_SHOTS_DIR: ${{ runner.temp }}/console-shots
+        run: bash scripts/console_e2e.sh

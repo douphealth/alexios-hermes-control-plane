@@ -1,8 +1,9 @@
 from time import monotonic
 from typing import Any, TypeVar
 
-import httpx
 from pydantic import BaseModel
+
+from alexios_hermes_control_plane.services.http import borrowed_client
 
 from .base import Invocation, ModelAdapter
 
@@ -52,7 +53,7 @@ class ResponsesCompatibleAdapter[T: BaseModel](ModelAdapter[T]):
             payload["reasoning"] = {"effort": self.reasoning_effort}
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         started = monotonic()
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with borrowed_client(f"model:{self.base_url}", timeout=self.timeout) as client:
             response = await client.post(
                 f"{self.base_url}/responses", headers=headers, json=payload
             )
@@ -69,6 +70,8 @@ class ResponsesCompatibleAdapter[T: BaseModel](ModelAdapter[T]):
             input_tokens=_int_or_none(usage.get("input_tokens")),
             output_tokens=_int_or_none(usage.get("output_tokens")),
             total_tokens=_int_or_none(usage.get("total_tokens")),
+            cached_input_tokens=_detail(usage, "input_tokens_details", "cached_tokens"),
+            cache_write_tokens=_detail(usage, "input_tokens_details", "cache_write_tokens"),
         )
 
 
@@ -91,4 +94,9 @@ def _extract_output_text(data: dict[str, Any]) -> str:
 
 
 def _int_or_none(value: object) -> int | None:
-    return value if isinstance(value, int) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _detail(usage: dict[str, Any], group: str, name: str) -> int | None:
+    details = usage.get(group)
+    return _int_or_none(details.get(name)) if isinstance(details, dict) else None

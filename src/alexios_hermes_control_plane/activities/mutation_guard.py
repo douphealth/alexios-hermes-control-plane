@@ -1,10 +1,12 @@
 from typing import Any
 
-import asyncpg  # type: ignore[import-untyped]
 from temporalio import activity
 
+from alexios_hermes_control_plane import db
 from alexios_hermes_control_plane.config import get_settings
+from alexios_hermes_control_plane.schemas.common import RunMode
 from alexios_hermes_control_plane.schemas.execution import WordPressMutation
+from alexios_hermes_control_plane.services import write_ownership
 
 _DEFAULT_COOLDOWN_DAYS = 7
 
@@ -18,9 +20,7 @@ async def mutation_target_eligible(
     """Reject recently changed URLs before an expensive implementer call."""
     if cooldown_days < 1:
         raise ValueError("cooldown_days must be >= 1")
-    settings = get_settings()
-    connection = await asyncpg.connect(settings.database_url)
-    try:
+    async with (await db.pool()).acquire() as connection:
         row = await connection.fetchrow(
             """
             SELECT mutation_id, mutation_type, applied_at,
@@ -37,8 +37,6 @@ async def mutation_target_eligible(
             target_url,
             cooldown_days,
         )
-    finally:
-        await connection.close()
     if row is None:
         return {"eligible": True, "reason": "NO_PRIOR_VALIDATED_MUTATION"}
     if not bool(row["cooldown_matured"]):
@@ -62,12 +60,21 @@ async def mutation_target_eligible(
 async def mutation_candidate_eligible(
     mutation_payload: dict[str, Any],
     cooldown_days: int = _DEFAULT_COOLDOWN_DAYS,
+    mode: str | None = None,
 ) -> dict[str, Any]:
-    """Reject an exact previously validated mutation and re-check URL cooldown before apply."""
+    """Reject an exact previously validated mutation and re-check URL cooldown before apply.
+
+    With mode PRODUCTION_APPROVED, first skip a write the ownership contract refuses (another
+    engine owns its scope, or the contract cannot be read): the reserved write path would refuse
+    it anyway (activities/wordpress.py), so no baseline read, reservation or lock is spent on it.
+    Workflows recorded before the mode was passed send none and keep the old checks only.
+    """
     mutation = WordPressMutation.model_validate(mutation_payload)
-    settings = get_settings()
-    connection = await asyncpg.connect(settings.database_url)
-    try:
+    if mode is not None and RunMode(mode) == RunMode.PRODUCTION_APPROVED:
+        refusal = await write_ownership.write_refusal(get_settings(), mutation.mutation_type)
+        if refusal is not None:
+            return {"eligible": False, "reason": refusal}
+    async with (await db.pool()).acquire() as connection:
         duplicate = await connection.fetchrow(
             """
             SELECT mutation_id, applied_at
@@ -77,8 +84,6 @@ async def mutation_candidate_eligible(
             """,
             mutation.mutation_id,
         )
-    finally:
-        await connection.close()
     if duplicate is not None:
         return {
             "eligible": False,

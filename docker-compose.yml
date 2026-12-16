@@ -1,51 +1,263 @@
+# Production topology. Images are pinned; Temporal state is durable; the schema is managed by the
+# one-shot `migrate` service, which every application service waits for.
+#
+# Temporal runs the production server image on PostgreSQL (databases `temporal` and
+# `temporal_visibility` on the `postgres` service, owned by the dedicated role `temporal`):
+#   temporal-db-role -> temporal-schema -> temporal (healthy) -> temporal-namespace -> app services.
+# The one-shots are idempotent and re-run on every `up`. TEMPORAL_DB_PASSWORD is required.
+# The previous SQLite dev server is kept as `temporal-legacy` behind the `legacy-temporal` profile,
+# only to drain in-flight workflows (docs/production/RUNBOOK.md, "Temporal cutover").
+# Credential isolation: `.env` holds settings every service may see (DATABASE_URL, TEMPORAL_*,
+# budgets, flags). Integration secrets go in `.env.worker` (worker + scheduler only: WordPress
+# application passwords, model keys, AXIOM_CC_TOKEN, INDEX_ENGINE_READ_TOKEN, COORDINATION_TOKEN)
+# and API-only secrets in `.env.api` (API_TOKENS_JSON, TELEGRAM_WEBHOOK_SECRET).
+# scripts/check_credential_isolation.py lists (names only) any secret in the wrong file.
+x-app: &app
+  image: ahcp:${AHCP_IMAGE_TAG:-local}
+  build: .
+  env_file:
+    - path: .env
+      required: false
+    - path: .env.worker
+      required: false
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+  restart: unless-stopped
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: *logging
+
+# Temporal admin-tools (temporal CLI, temporal-sql-tool); its version must match the server's.
+x-temporal-admin: &temporal-admin
+  <<: *hardening
+  image: temporalio/admin-tools:1.32.3
+  environment:
+    TEMPORAL_ADDRESS: temporal:7233
+  restart: "no"
+
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:1.0.0-pg16
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: hermes_control_plane
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./db/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d hermes_control_plane"]
       interval: 5s
       timeout: 5s
       retries: 20
+    logging: *logging
+    restart: unless-stopped
+
+  # One-shot: the dedicated `temporal` role (LOGIN CREATEDB, no superuser). The password is
+  # (re)set from TEMPORAL_DB_PASSWORD on every run, so a rotated secret applies on the next `up`.
+  temporal-db-role:
+    <<: *hardening
+    image: pgvector/pgvector:1.0.0-pg16
+    user: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGDATABASE: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      TEMPORAL_DB_PASSWORD: ${TEMPORAL_DB_PASSWORD:?TEMPORAL_DB_PASSWORD must be set}
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        psql -X -q -v ON_ERROR_STOP=1 -v pw="$$TEMPORAL_DB_PASSWORD" <<'SQL'
+        SELECT 'CREATE ROLE temporal LOGIN CREATEDB'
+         WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'temporal')\gexec
+        ALTER ROLE temporal WITH LOGIN CREATEDB NOSUPERUSER NOCREATEROLE PASSWORD :'pw';
+        SQL
+        echo "temporal role ready"
+    restart: "no"
+
+  # One-shot, idempotent: creates `temporal` and `temporal_visibility` (owned by the `temporal`
+  # role), installs the versioning tables, then applies every pending versioned schema update.
+  # Runs before the server on every `up`, so bumping both Temporal image tags upgrades the schema
+  # before the new server starts.
+  temporal-schema:
+    <<: *temporal-admin
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal-db-role:
+        condition: service_completed_successfully
+    environment:
+      SQL_PLUGIN: postgres12
+      SQL_HOST: postgres
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: ${TEMPORAL_DB_PASSWORD:?TEMPORAL_DB_PASSWORD must be set}
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        schemas=/etc/temporal/schema/postgresql/v12
+        for pair in temporal:temporal temporal_visibility:visibility; do
+          db=$${pair%%:*}; dir=$$schemas/$${pair##*:}/versioned
+          # Each step is a no-op when already applied (an existing database counts as success)
+          # and exits non-zero on any real error, which stops the job and the server start.
+          temporal-sql-tool --db "$$db" create-database
+          temporal-sql-tool --db "$$db" setup-schema -v 0.0
+          temporal-sql-tool --db "$$db" update-schema -d "$$dir"
+          echo "database $$db: schema up to date"
+        done
 
   temporal:
-    image: temporalio/temporal:latest
-    command: ["server", "start-dev", "--ip", "0.0.0.0", "--ui-port", "8233"]
+    <<: *hardening
+    image: temporalio/server:1.32.3
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal-schema:
+        condition: service_completed_successfully
+    environment:
+      DB: postgres12
+      POSTGRES_SEEDS: postgres
+      DB_PORT: "5432"
+      POSTGRES_USER: temporal
+      POSTGRES_PWD: ${TEMPORAL_DB_PASSWORD:?TEMPORAL_DB_PASSWORD must be set}
+      DBNAME: temporal
+      VISIBILITY_DBNAME: temporal_visibility
+      # Fixed when the cluster is first created; changing it later corrupts routing. Never edit.
+      NUM_HISTORY_SHARDS: "4"
+      BIND_ON_IP: 0.0.0.0
+      DYNAMIC_CONFIG_FILE_PATH: /etc/temporal/dynamicconfig/production.yaml
+    volumes:
+      - ./deploy/temporal/dynamicconfig:/etc/temporal/dynamicconfig:ro
     ports:
       - "127.0.0.1:7233:7233"
-      - "127.0.0.1:8233:8233"
     healthcheck:
-      test: ["CMD", "temporal", "workflow", "list", "--address", "localhost:7233", "--limit", "1"]
+      # The server image has no temporal CLI. busybox wget asks the frontend's HTTP API: 200 once
+      # the frontend serves, 503 while PostgreSQL is unreachable (checked by the smoke test).
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7243/api/v1/cluster-info"]
       interval: 5s
       timeout: 5s
       retries: 30
+      start_period: 10s
+    restart: unless-stopped
 
-  api:
-    build: .
+  # One-shot, idempotent: registers the `default` namespace if it does not exist yet and waits
+  # until the frontend serves it (namespace caches refresh asynchronously).
+  temporal-namespace:
+    <<: *temporal-admin
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      NAMESPACE_RETENTION: ${TEMPORAL_NAMESPACE_RETENTION:-168h}
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        if temporal operator namespace describe --namespace default >/dev/null 2>&1; then
+          echo "namespace default: already exists"
+        else
+          temporal operator namespace create --namespace default --retention "$$NAMESPACE_RETENTION"
+          echo "namespace default: created (retention $$NAMESPACE_RETENTION)"
+        fi
+        for _ in $$(seq 1 30); do
+          if temporal workflow count --namespace default >/dev/null 2>&1; then
+            echo "namespace default: serving"
+            exit 0
+          fi
+          sleep 2
+        done
+        echo "namespace default: not served after 60s" >&2
+        exit 1
+
+  # Operator shell: `docker compose run --rm temporal-admin temporal schedule list`.
+  temporal-admin:
+    <<: *temporal-admin
+    profiles: ["tools"]
+
+  # Legacy SQLite dev server (temporalio/temporal 1.10.2, volume temporal_data). Not started by
+  # default. Start it only to drain workflows that were in flight at the cutover, together with
+  # `worker-legacy`; never alongside a container of the previous release that mounts the same volume.
+  temporal-legacy:
+    profiles: ["legacy-temporal"]
+    image: temporalio/temporal:1.10.2
+    command:
+      - server
+      - start-dev
+      - --ip
+      - 0.0.0.0
+      - --ui-port
+      - "8233"
+      - --db-filename
+      - /home/temporal/temporal.db
+    volumes:
+      - temporal_data:/home/temporal
+    ports:
+      - "127.0.0.1:17233:7233"
+      - "127.0.0.1:8233:8233"
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "localhost:7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    logging: *logging
+    restart: "no"
+
+  migrate:
+    <<: *app
     env_file:
       - path: .env
+        required: false
+    command: ["ahcp-migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.api
         required: false
     depends_on:
       temporal:
         condition: service_healthy
+      temporal-namespace:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:8080:8080"
     command: ["ahcp-api"]
-    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
 
-  worker:
-    build: .
-    env_file:
-      - path: .env
-        required: false
+  worker: &worker
+    <<: *app
     volumes:
       - type: bind
         source: ${GSC_SERVICE_ACCOUNT_HOST_FILE:-./secrets/gsc-service-account.json}
@@ -57,24 +269,54 @@ services:
     depends_on:
       temporal:
         condition: service_healthy
+      temporal-namespace:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    # SIGTERM drains in-flight activities for WORKER_SHUTDOWN_GRACE_SECONDS (default 60) before
+    # exit; the runtime must wait longer than that before it kills the process.
+    stop_grace_period: 90s
     command: ["ahcp-worker"]
-    restart: unless-stopped
+
+  # Drain-only worker for the legacy server (profile legacy-temporal). Same image and mounts as
+  # `worker`; finishes workflows that were in flight on SQLite at the cutover. No scheduler runs
+  # against the legacy server: confirm its schedules are paused before starting this worker.
+  worker-legacy:
+    <<: *worker
+    profiles: ["legacy-temporal"]
+    environment:
+      TEMPORAL_ADDRESS: temporal-legacy:7233
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal-legacy:
+        condition: service_healthy
+    restart: "no"
 
   scheduler:
-    build: .
-    env_file:
-      - path: .env
-        required: false
+    <<: *app
+    # Integration probes (services/integration_probes.py) read GSC with the same credential.
+    volumes:
+      - type: bind
+        source: ${GSC_SERVICE_ACCOUNT_HOST_FILE:-./secrets/gsc-service-account.json}
+        target: /run/secrets/gsc-service-account.json
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       temporal:
         condition: service_healthy
+      temporal-namespace:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
       worker:
         condition: service_started
     command: ["ahcp-autonomous-scheduler"]
-    restart: unless-stopped
 
 volumes:
   postgres_data:
+  temporal_data:
   wordpress_backups:

@@ -1,0 +1,9 @@
+# Temporal server dynamic config, mounted read-only at /etc/temporal/dynamicconfig and re-read every
+# 60 seconds (no restart needed). The server refuses to start without this file.
+# Keys and defaults: https://github.com/temporalio/temporal/blob/main/common/dynamicconfig/constants.go
+# Format:
+#   <key>:
+#     - value: <value>
+#       constraints: {}        # or {namespace: "default"} to scope it
+#
+# Intentionally empty: the server defaults fit this control plane's volume (a few workflows a day).

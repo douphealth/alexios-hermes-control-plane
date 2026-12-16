@@ -4,7 +4,27 @@ Durable, API-first orchestration for **Alexios Hermes Intelligence OS**.
 
 Telegram is the human interface, not the inter-agent message bus. Temporal owns durable orchestration and retries. PostgreSQL/pgvector owns machine state. Each model provider sits behind a typed adapter. Agent outputs are schema-validated before they can enter workflow state.
 
-## Current status — v0.3
+## Current status — v0.4 (production release candidate, writes disabled)
+
+Added on top of v0.3 (details and evidence: `docs/production/LEDGER.md`; operations:
+`docs/production/RUNBOOK.md`; rollback: `docs/production/ROLLBACK.md`):
+
+- reserved, fenced WordPress writes: one-transaction reservation (kill switch, site pause,
+  unresolved writes, cooldown, production authorization, fencing token, URL+site leases), durable
+  intents, apply-once with APPLIED / NOT_APPLIED / AMBIGUOUS, read-only reconciliation, field-level
+  conflict-safe rollback; production writes also need an expiring per-site authorization;
+- deterministic post-judge grounding: namespaced finding ids, known same-site evidence that
+  mentions the target, verifier-cleared support, clamped confidence; PARTIAL support is never
+  production-eligible;
+- authenticated, scoped, rate-limited, idempotent, audited API with operator controls;
+- final-data GSC windows, property totals, pagination and missing-vs-zero semantics; robots-aware
+  bounded technical crawl; read-only Index Engine evidence; honest capability registry;
+- no model calls without evidence, explicit reuse of identical analyses, priced cost accounting
+  and a daily budget; content-addressed evidence lineage;
+- Temporal Schedules (overlap SKIP), durable Temporal state, managed migrations, pinned images,
+  hash-locked dependencies, least-privilege containers, CI with PostgreSQL.
+
+### v0.3 baseline
 
 Implemented:
 
@@ -18,8 +38,8 @@ Implemented:
 - three specialist calls in parallel: GLM diagnostician, GPT-5.6 Terra strategist, GPT-5.6 Luna state/triage;
 - independent GLM Flash verifier gate: every specialist finding is audited against supplied evidence;
 - **fail-closed decision eligibility in application code**: UNGROUNDED and UNVERIFIED findings
-  are removed before the judge is invoked; PARTIAL findings receive a deterministic 50% confidence
-  penalty; a run may safely return zero interventions if nothing clears the gate;
+  are removed before the judge is invoked; PARTIAL support caps confidence and is never
+  production-eligible; a run may safely return zero interventions if nothing clears the gate;
 - GPT-5.6 Sol final judge selecting a maximum of three interventions, with a deterministic
   decision score computed in code (impact × confidence × revenue alignment ÷ (effort ×
   time-to-signal) × reversibility);
@@ -110,9 +130,18 @@ docker compose up --build
 Endpoints:
 
 - API: `http://localhost:8080`
+- operator console: `http://localhost:8080/console`
 - health: `GET /healthz`
 - readiness: `GET /readyz`
 - Temporal UI: `http://localhost:8233`
+
+Operator console: sign in once by pasting an API token from `API_TOKENS_JSON`. The server keeps a
+12-hour session (only its SHA-256 is stored; HttpOnly, SameSite=Strict cookie, Secure over https
+or with `APP_ENV=production`) and the page calls the same `/v1` endpoints with the token's
+scopes; actions the token lacks a scope for are hidden with the reason. Cookie-authenticated
+writes must send the `X-AHCP-CSRF` header and a same-host `Origin`; bearer clients are unchanged.
+Rotating or removing a token ends its sessions. Browser tests: `bash scripts/console_e2e.sh`
+(needs PostgreSQL and Playwright for Node with Chromium; it rebuilds a disposable database).
 
 Start a portfolio run without Telegram:
 

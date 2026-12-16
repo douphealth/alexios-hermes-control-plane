@@ -39,7 +39,8 @@ class OutcomeMeasurementWorkflow:
                         retry_policy=RetryPolicy(maximum_attempts=2),
                     ),
                 )
-                measured.append(result)
+                if result.get("recorded", True):
+                    measured.append(result)
             except Exception as exc:
                 failed.append(
                     {

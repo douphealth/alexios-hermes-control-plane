@@ -84,8 +84,7 @@ OPERATING_RULES: tuple[str, ...] = (
     "never be tag-injected.",
     "Snippet layers can override titles, descriptions, and schema — sync every "
     "layer plus Yoast indexables when changing metadata.",
-    "Cloudflare caches 404s; a vanished page may still serve. Verify live state, "
-    "not just origin.",
+    "Cloudflare caches 404s; a vanished page may still serve. Verify live state, not just origin.",
 )
 
 

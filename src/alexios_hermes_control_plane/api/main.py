@@ -1,61 +1,227 @@
-import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request, status
+"""HTTP API. Every /v1 route needs a scoped bearer token or an operator console session
+(api/security.py, api/web.py); POSTs that start work accept a principal-scoped Idempotency-Key;
+requests are rate limited and audited; errors and audit details are redacted. /healthz is public
+and reveals no configuration. /console serves the operator console page."""
 
+import asyncio
+import hmac
+import logging
+import re
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal, get_args
+
+import uvicorn
+from fastapi import Body, FastAPI, Header, HTTPException, Path, Query, Request, Response, status
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from alexios_hermes_control_plane import db
+from alexios_hermes_control_plane.api import web
+from alexios_hermes_control_plane.api.body_limit import BodyLimit
+from alexios_hermes_control_plane.api.security import (
+    Principal,
+    audit,
+    client_address,
+    idempotency_abandon,
+    idempotency_claim,
+    idempotency_complete,
+    request_digest,
+    require,
+    scope_key,
+)
 from alexios_hermes_control_plane.config import get_settings
 from alexios_hermes_control_plane.schemas.common import PortfolioRunRequest, RunMode
+from alexios_hermes_control_plane.services import (
+    controls,
+    integration_health,
+    learning,
+    opportunities,
+    system_status,
+)
+from alexios_hermes_control_plane.services.capabilities import capabilities
+from alexios_hermes_control_plane.services.console_summary import core as console_summary_core
 from alexios_hermes_control_plane.services.ledger import Ledger
+from alexios_hermes_control_plane.services.redaction import install_log_redaction, redact
 from alexios_hermes_control_plane.services.telegram import (
     TelegramClient,
     parse_feedback_command,
     parse_portfolio_command,
 )
-from alexios_hermes_control_plane.services.temporal import WorkflowService
+from alexios_hermes_control_plane.services.temporal import WorkflowService, temporal_ready
 
-settings = get_settings()
-app = FastAPI(title="Alexios Hermes Control Plane", version="0.3.0")
+logger = logging.getLogger("ahcp.api")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    install_log_redaction()
+    try:
+        yield
+    finally:
+        await db.close_pools()
+
+
+app = FastAPI(title="Alexios Hermes Control Plane", version="0.5.0", lifespan=lifespan)
+MAX_BODY_BYTES = 256 * 1024
+app.add_middleware(BodyLimit, max_bytes=MAX_BODY_BYTES)
+RUN_ID = r"^[A-Za-z0-9._:-]{1,128}$"
+_AUDITED_PREFIXES = ("/v1/", "/telegram/", "/console/session")
+RUNS_READ = require("runs:read")
+RUNS_WRITE = require("runs:write")
+FEEDBACK_WRITE = require("feedback:write")
+CONTROLS_READ = require("controls:read")
+CONTROLS_WRITE = require("controls:write")
+Verdict = Literal["ADOPTED", "REJECTED", "EXECUTED_VERIFIED", "EXECUTED_NO_SIGNAL", "PARTIAL"]
+
+
+class FeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intervention_rank: int = Field(ge=1, le=3)
+    verdict: Verdict
+    outcome_note: str | None = Field(default=None, max_length=2000)
+
+
+class FlagRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    paused: bool
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class AuthorizationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    site: str = Field(min_length=3, max_length=255)
+    url_prefix: str | None = Field(default=None, max_length=2000)
+    mutation_types: list[str] = Field(default_factory=lambda: ["TITLE"], max_length=2)
+    max_mutations: int = Field(ge=1, le=20)
+    expires_in_hours: int = Field(default=24, ge=1, le=72)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class ResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    resolution: controls.Resolution
+    note: str = Field(min_length=3, max_length=1000)
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    request_id = request.headers.get("x-request-id", "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{8,64}", request_id):
+        request_id = uuid.uuid4().hex
+    request.state.request_id = request_id
+    request.state.principal = None
+    length = request.headers.get("content-length")
+    if length is not None and (not length.isdigit() or int(length) > MAX_BODY_BYTES):
+        response: Response = JSONResponse({"detail": "Request body too large"}, status_code=413)
+    else:
+        try:
+            response = await call_next(request)
+        except Exception as exc:  # noqa: BLE001 - never leak internals; log redacted
+            logger.error("unhandled %s %s: %s", request.method, request.url.path, redact(exc))
+            response = JSONResponse(
+                {"detail": "Internal error", "request_id": request_id}, status_code=500
+            )
+    response.headers["X-Request-ID"] = request_id
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if web.is_console_path(request.url.path):
+        response.headers.update(web.CONSOLE_HEADERS)
+    if request.url.path.startswith(_AUDITED_PREFIXES):
+        route = request.scope.get("route")
+        try:
+            await audit(
+                request_id,
+                request.state.principal,
+                request.method,
+                getattr(route, "path", request.url.path),
+                response.status_code,
+                client_address(request),
+            )
+        except Exception as exc:  # noqa: BLE001 - the request already happened; record failure
+            logger.error("audit write failed for %s: %s", request_id, redact(exc))
+    return response
+
+
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+    return JSONResponse(
+        {"detail": redact(exc.detail), "request_id": getattr(request.state, "request_id", None)},
+        status_code=exc.status_code,
+        headers=exc.headers,
+    )
+
+
+app.include_router(web.router)
 
 
 @app.get("/healthz")
 async def healthz() -> dict[str, object]:
-    return {
-        "status": "ok",
-        "environment": settings.app_env,
-        "production_writes_enabled": settings.allow_production_writes,
-    }
+    return {"status": "ok"}
 
 
 @app.get("/readyz")
-async def readyz() -> dict[str, object]:
-    ledger = Ledger(settings.database_url)
-    try:
-        database_ok = await ledger.ping()
-    finally:
-        await ledger.close()
-    return {"status": "ready" if database_ok else "not_ready", "database": database_ok}
+async def readyz(response: Response) -> dict[str, object]:
+    settings = get_settings()
+
+    async def database() -> bool:
+        try:
+            return bool(await (await db.pool()).fetchval("SELECT 1") == 1)
+        except Exception:  # noqa: BLE001 - readiness reports, never raises
+            return False
+
+    database_ok, temporal_ok = await asyncio.gather(
+        asyncio.wait_for(database(), 3.0),
+        asyncio.wait_for(temporal_ready(settings), 3.0),
+        return_exceptions=True,
+    )
+    checks = {"database": database_ok is True, "temporal": temporal_ok is True}
+    ready = all(checks.values())
+    response.status_code = 200 if ready else 503
+    return {"status": "ready" if ready else "not_ready", **checks}
+
+
+async def _ledger() -> Ledger:
+    return Ledger(get_settings().database_url, pool=await db.pool())
 
 
 @app.post("/v1/runs/portfolio", status_code=status.HTTP_202_ACCEPTED)
 async def start_portfolio_run(
-    request: PortfolioRunRequest,
+    body: PortfolioRunRequest,
+    principal: Principal = RUNS_WRITE,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-) -> dict[str, str]:
+) -> dict[str, Any]:
+    scoped = None
+    if idempotency_key:
+        scoped = scope_key(principal, "runs.portfolio", idempotency_key)
+        replay = await idempotency_claim(scoped, request_digest(body.model_dump(mode="json")))
+        if replay is not None:
+            return {**replay, "idempotent_replay": True}
     try:
-        run_id = await WorkflowService(settings).start_portfolio_run(
-            request,
-            idempotency_key=idempotency_key,
+        run_id = await WorkflowService(get_settings()).start_portfolio_run(
+            body, idempotency_key=scoped
         )
     except PermissionError as exc:
+        if scoped:
+            await idempotency_abandon(scoped)
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    return {"run_id": run_id, "status": "STARTED"}
+    except BaseException:
+        if scoped:
+            await idempotency_abandon(scoped)
+        raise
+    result = {"run_id": run_id, "status": "STARTED"}
+    if scoped:
+        await idempotency_complete(scoped, 202, result)
+    return result
 
 
 @app.get("/v1/runs/{run_id}")
-async def get_run(run_id: str) -> dict[str, object]:
-    ledger = Ledger(settings.database_url)
-    try:
-        result = await ledger.get_run(run_id)
-    finally:
-        await ledger.close()
+async def get_run(
+    run_id: str = Path(pattern=RUN_ID), principal: Principal = RUNS_READ
+) -> dict[str, object]:
+    result = await (await _ledger()).get_run(run_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Run not found")
     return result
@@ -63,65 +229,263 @@ async def get_run(run_id: str) -> dict[str, object]:
 
 @app.post("/v1/runs/{run_id}/feedback", status_code=status.HTTP_202_ACCEPTED)
 async def submit_feedback(
-    run_id: str,
-    payload: dict[str, object],
+    payload: FeedbackRequest,
+    run_id: str = Path(pattern=RUN_ID),
+    principal: Principal = FEEDBACK_WRITE,
 ) -> dict[str, str]:
-    """Operator verdict on a chosen intervention. Feeds the feedback memory that
-    future runs ingest, so prompts compound instead of repeating rejected advice."""
-    rank = payload.get("intervention_rank")
-    verdict = str(payload.get("verdict", ""))
-    outcome_note = payload.get("outcome_note")
-    allowed = {"ADOPTED", "REJECTED", "EXECUTED_VERIFIED", "EXECUTED_NO_SIGNAL", "PARTIAL"}
-    if not isinstance(rank, int) or not 1 <= rank <= 3:
-        raise HTTPException(status_code=422, detail="intervention_rank must be an integer 1-3")
-    if verdict not in allowed:
-        raise HTTPException(status_code=422, detail=f"verdict must be one of {sorted(allowed)}")
-    ledger = Ledger(settings.database_url)
-    try:
-        run = await ledger.get_run(run_id)
-        if run is None:
-            raise HTTPException(status_code=404, detail="Run not found")
-        await ledger.record_feedback(
-            run_id,
-            rank,
-            verdict,
-            str(outcome_note) if isinstance(outcome_note, str) and outcome_note else None,
-        )
-    finally:
-        await ledger.close()
+    """Operator verdict on a chosen intervention; feeds the memory future runs ingest."""
+    ledger = await _ledger()
+    if await ledger.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    await ledger.record_feedback(
+        run_id, payload.intervention_rank, payload.verdict, payload.outcome_note or None
+    )
     return {"run_id": run_id, "status": "RECORDED"}
+
+
+def _context(request: Request) -> dict[str, Any]:
+    return {"request_id": request.state.request_id, "client_ip": client_address(request)}
+
+
+@app.get("/v1/controls")
+async def get_controls(principal: Principal = CONTROLS_READ) -> dict[str, Any]:
+    return {
+        **await controls.snapshot(),
+        "production_writes_enabled": get_settings().allow_production_writes,
+    }
+
+
+@app.put("/v1/controls/kill-switch")
+async def set_kill_switch(
+    request: Request, payload: FlagRequest, principal: Principal = CONTROLS_WRITE
+) -> dict[str, Any]:
+    return await controls.set_flag(
+        "global", payload.paused, payload.reason, principal.name, _context(request)
+    )
+
+
+@app.put("/v1/controls/sites/{site}")
+async def set_site_pause(
+    request: Request,
+    payload: FlagRequest,
+    site: str = Path(min_length=3, max_length=255),
+    principal: Principal = CONTROLS_WRITE,
+) -> dict[str, Any]:
+    try:
+        return await controls.set_flag(
+            site, payload.paused, payload.reason, principal.name, _context(request)
+        )
+    except controls.ControlError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/v1/controls/authorizations", status_code=status.HTTP_201_CREATED)
+async def create_authorization(
+    request: Request,
+    payload: AuthorizationRequest,
+    principal: Principal = CONTROLS_WRITE,
+) -> dict[str, Any]:
+    """A bounded, expiring production budget. It does not enable production writes by itself:
+    ALLOW_PRODUCTION_WRITES must also be true and every write still needs a reservation."""
+    try:
+        return await controls.create_authorization(
+            **payload.model_dump(), actor=principal.name, context=_context(request)
+        )
+    except ValueError as exc:  # ControlError is a ValueError
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.delete("/v1/controls/authorizations/{authorization_id}")
+async def revoke_authorization(
+    request: Request,
+    authorization_id: int = Path(ge=1),
+    principal: Principal = CONTROLS_WRITE,
+) -> dict[str, Any]:
+    revoked = await controls.revoke_authorization(
+        authorization_id, principal.name, _context(request)
+    )
+    if not revoked:
+        raise HTTPException(status_code=404, detail="No active authorization with that id")
+    return {"id": authorization_id, "revoked": True}
+
+
+@app.get("/v1/writes")
+async def list_writes(
+    state: str | None = Query(default=None, pattern=r"^[A-Z_]{3,30}$"),
+    limit: int = Query(default=50, ge=1, le=500),
+    principal: Principal = CONTROLS_READ,
+) -> dict[str, Any]:
+    return {"writes": await controls.list_intents(state, limit)}
+
+
+@app.post("/v1/writes/{mutation_id}/resolve")
+async def resolve_write(
+    request: Request,
+    payload: ResolveRequest,
+    mutation_id: str = Path(pattern=RUN_ID),
+    principal: Principal = CONTROLS_WRITE,
+) -> dict[str, Any]:
+    try:
+        return await controls.resolve_intent(
+            mutation_id, payload.resolution, payload.note, principal.name, _context(request)
+        )
+    except controls.ControlError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/v1/capabilities")
+async def list_capabilities(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    """Integration contracts and whether this process holds their configuration.
+
+    With credential isolation the API process holds no integration secrets, so `configured` here
+    describes the API process only; /v1/integrations/health reports what a real probe verified
+    from the worker side."""
+    return {
+        "capabilities": capabilities(get_settings()),
+        "scope": "configuration visible to the API process",
+        "verified_status": "/v1/integrations/health",
+    }
+
+
+@app.get("/v1/console/summary")
+async def console_summary(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    """One read for an operator console: what needs a decision now, measured results, spend
+    and verified integration health. Every number comes from a stored record; missing data is
+    reported as missing, never as zero."""
+    settings = get_settings()
+    ledger = await _ledger()
+    recent, core = await asyncio.gather(ledger.recent_runs(10), console_summary_core(settings))
+    return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        **core,
+        "recent_runs": recent,
+        "production_writes_enabled": settings.allow_production_writes,
+        "capabilities": capabilities(settings),
+    }
+
+
+class OpportunityDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["AUTHORIZED", "REJECTED"]
+    note: str = Field(min_length=3, max_length=1000)
+
+
+@app.get("/v1/opportunities")
+async def list_opportunities(
+    state: str | None = Query(default=None, max_length=200),
+    site: str | None = Query(default=None, max_length=255),
+    limit: int = Query(default=100, ge=1, le=500),
+    principal: Principal = RUNS_READ,
+) -> dict[str, Any]:
+    """Opportunities by priority. Each carries its ownership `scope`, the `owner_engine` of that
+    scope (null when unknown or unowned), how it was handed over (`dispatch_state`,
+    `dispatch_ref`, `completed_ref`; services/dispatch.py) and whether it is a measurement
+    `holdout` (never authorized)."""
+    states = tuple(s for s in state.split(",") if s) if state else None
+    if states and not set(states) <= set(opportunities.TRANSITIONS):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown state")
+    return {"opportunities": await opportunities.listing(states, limit, site)}
+
+
+@app.get("/v1/opportunities/{opportunity_id}")
+async def get_opportunity(
+    opportunity_id: str = Path(min_length=3, max_length=128), principal: Principal = RUNS_READ
+) -> dict[str, Any]:
+    rows = [
+        o for o in await opportunities.listing(None, 500) if o["opportunity_id"] == opportunity_id
+    ]
+    if not rows:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "opportunity not found")
+    return {**rows[0], "history": await opportunities.history(opportunity_id)}
+
+
+@app.post("/v1/opportunities/{opportunity_id}/decision")
+async def decide_opportunity(
+    payload: OpportunityDecision,
+    opportunity_id: str = Path(min_length=3, max_length=128),
+    principal: Principal = CONTROLS_WRITE,
+) -> dict[str, Any]:
+    """A person's decision on a prioritized opportunity. AUTHORIZED approves the mission for
+    planning; it never authorizes a production write by itself. When another engine owns the
+    work, Hermes hands it to that engine at its next analysis run and writes nothing itself.
+    AUTHORIZED is refused (409) for a measurement holdout."""
+    try:
+        return await opportunities.decide(
+            opportunity_id, payload.decision, principal.name, payload.note
+        )
+    except KeyError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "opportunity not found") from exc
+    except opportunities.InvalidTransition as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+
+@app.get("/v1/integrations/health")
+async def get_integration_health(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    return {"integrations": await integration_health.snapshot()}
+
+
+@app.get("/v1/system/status")
+async def get_system_status(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    """What is running now and what happened last, from ledger rows only."""
+    return await system_status.snapshot(get_settings())
+
+
+@app.get("/v1/learning")
+async def get_learning(principal: Principal = RUNS_READ) -> dict[str, Any]:
+    """Execution success, uncontrolled pre/post impact (by intervention, site, opportunity code,
+    model and prompt version), the latest stored matched-control difference-in-differences run
+    (by engine x kind, scope, site, opportunity code; coverage; holdouts) and the calibration,
+    each with 90% intervals, n and the method's limits. Cached rows only: nothing is recomputed
+    per request (services/calibration.py computes daily)."""
+    return await learning.report()
+
+
+async def _claim_telegram_update(update_id: int, update: dict[str, Any]) -> bool:
+    """Telegram retries webhooks: each update_id is processed once."""
+    claimed = await (await db.pool()).fetchval(
+        "INSERT INTO api_idempotency(scope_key, request_sha256, status_code, response_json) "
+        "VALUES($1,$2,202,'{}'::jsonb) ON CONFLICT (scope_key) DO NOTHING RETURNING scope_key",
+        f"telegram:update:{update_id}",
+        request_digest(update),
+    )
+    return claimed is not None
 
 
 @app.post("/telegram/webhook", status_code=status.HTTP_202_ACCEPTED)
 async def telegram_webhook(
     request: Request,
+    update: Annotated[dict[str, Any], Body()],
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
 ) -> dict[str, str]:
+    settings = get_settings()
     try:
         settings.assert_secure_telegram_config()
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    if settings.telegram_webhook_secret and (
-        x_telegram_bot_api_secret_token != settings.telegram_webhook_secret
+    if not hmac.compare_digest(
+        (x_telegram_bot_api_secret_token or "").encode(),
+        (settings.telegram_webhook_secret or "").encode(),
     ):
         raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret")
 
-    update = await request.json()
     update_id = update.get("update_id")
     message = update.get("message") or {}
     user = message.get("from") or {}
     user_id = user.get("id")
     chat_id = (message.get("chat") or {}).get("id")
-    text = (message.get("text") or "").strip()
+    text = str(message.get("text") or "").strip()[:4000]
 
     if not isinstance(user_id, int) or not isinstance(chat_id, int):
         return {"status": "IGNORED"}
-    if settings.allowed_telegram_users and user_id not in settings.allowed_telegram_users:
+    if user_id not in settings.allowed_telegram_users:
         raise HTTPException(status_code=403, detail="Telegram user not allowed")
+    request.state.principal = f"telegram:{user_id}"
     if not text:
         return {"status": "IGNORED"}
+    if isinstance(update_id, int) and not await _claim_telegram_update(update_id, update):
+        return {"status": "DUPLICATE"}
 
+    telegram = TelegramClient(settings.telegram_bot_token or "")
     objective = parse_portfolio_command(text)
     if objective is not None:
         idempotency_key = f"telegram:{update_id}" if isinstance(update_id, int) else None
@@ -130,10 +494,9 @@ async def telegram_webhook(
             notification_chat_id=chat_id,
             idempotency_key=idempotency_key,
         )
-        await TelegramClient(settings.telegram_bot_token or "").send_message(
+        await telegram.send_message(
             chat_id,
-            f"Portfolio run started: {run_id}\n"
-            "Mode: READ_ONLY\n"
+            f"Portfolio run started: {run_id}\nMode: READ_ONLY\n"
             "No production writes are permitted.",
         )
         return {"status": "STARTED", "run_id": run_id}
@@ -141,25 +504,26 @@ async def telegram_webhook(
     feedback = parse_feedback_command(text)
     if feedback is not None:
         run_prefix, rank, verdict_note = feedback
-        ledger = Ledger(settings.database_url)
-        try:
-            matched_run_id = await ledger.find_run_by_prefix(run_prefix)
-            if matched_run_id is None:
-                await TelegramClient(settings.telegram_bot_token or "").send_message(
-                    chat_id,
-                    f"No run found matching '{run_prefix}'. "
-                    "Use the run id from the completion message.",
-                )
-                return {"status": "IGNORED"}
-            verdict = verdict_note.split(maxsplit=1)[0]
-            note = verdict_note[len(verdict):].strip() or None
-            await ledger.record_feedback(matched_run_id, rank, verdict, note)
-        finally:
-            await ledger.close()
-        await TelegramClient(settings.telegram_bot_token or "").send_message(
+        verdict = verdict_note.split(maxsplit=1)[0].upper() if verdict_note.strip() else ""
+        if verdict not in get_args(Verdict):
+            await telegram.send_message(
+                chat_id, f"Verdict must be one of: {', '.join(get_args(Verdict))}"
+            )
+            return {"status": "IGNORED"}
+        ledger = await _ledger()
+        matched_run_id = await ledger.find_run_by_prefix(run_prefix)
+        if matched_run_id is None:
+            await telegram.send_message(
+                chat_id,
+                f"No run found matching '{run_prefix}'. "
+                "Use the run id from the completion message.",
+            )
+            return {"status": "IGNORED"}
+        note = verdict_note.split(maxsplit=1)[1].strip()[:2000] if " " in verdict_note else None
+        await ledger.record_feedback(matched_run_id, rank, verdict, note or None)
+        await telegram.send_message(
             chat_id,
-            f"Feedback recorded for {matched_run_id} (rank {rank}). "
-            "Future runs will factor it in.",
+            f"Feedback recorded for {matched_run_id} (rank {rank}). Future runs will factor it in.",
         )
         return {"status": "RECORDED"}
 
@@ -167,9 +531,13 @@ async def telegram_webhook(
 
 
 def run() -> None:
+    settings = get_settings()
+    install_log_redaction()
     uvicorn.run(
         "alexios_hermes_control_plane.api.main:app",
         host=settings.api_host,
         port=settings.api_port,
         reload=False,
+        proxy_headers=True,
+        forwarded_allow_ips=settings.api_trusted_proxies,
     )

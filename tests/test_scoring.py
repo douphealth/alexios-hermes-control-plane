@@ -39,8 +39,12 @@ def test_reversibility_rewards_safe_interventions() -> None:
 def test_zero_confidence_kills_upside() -> None:
     assert (
         decision_score(
-            impact=10, confidence=0, revenue_alignment=10,
-            effort=1, reversibility=10, time_to_signal=1,
+            impact=10,
+            confidence=0,
+            revenue_alignment=10,
+            effort=1,
+            reversibility=10,
+            time_to_signal=1,
         )
         == 0
     )
@@ -49,11 +53,19 @@ def test_zero_confidence_kills_upside() -> None:
 def test_invalid_inputs_rejected() -> None:
     with pytest.raises(ValidationError):
         decision_score(
-            impact=11, confidence=0.5, revenue_alignment=5,
-            effort=5, reversibility=5, time_to_signal=5,
+            impact=11,
+            confidence=0.5,
+            revenue_alignment=5,
+            effort=5,
+            reversibility=5,
+            time_to_signal=5,
         )
     with pytest.raises(ValidationError):
         decision_score(
-            impact=5, confidence=1.5, revenue_alignment=5,
-            effort=5, reversibility=5, time_to_signal=5,
+            impact=5,
+            confidence=1.5,
+            revenue_alignment=5,
+            effort=5,
+            reversibility=5,
+            time_to_signal=5,
         )

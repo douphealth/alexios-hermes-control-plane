@@ -12,6 +12,9 @@ class Invocation[T: BaseModel]:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    # Input tokens the provider served from / wrote to its prompt cache (part of input_tokens).
+    cached_input_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 class ModelAdapter[T: BaseModel](ABC):
