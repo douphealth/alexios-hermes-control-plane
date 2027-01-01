@@ -63,14 +63,17 @@ def _t90(df: int) -> float:
     return _T90[max(eligible)] if eligible else 2.353
 
 
-def interval(values: list[float]) -> dict[str, Any]:
+def interval(values: list[float], *, lower_is_better: bool = False) -> dict[str, Any]:
+    """Mean with a 90% interval and its verdict. `lower_is_better`: for average position, where a
+    negative change means closer to the top."""
     n = len(values)
     if n < MIN_N:
         return {"n": n, "verdict": "INSUFFICIENT_DATA", "mean": None, "low": None, "high": None}
     mean = statistics.fmean(values)
     half = _t90(n - 1) * statistics.stdev(values) / math.sqrt(n)
     low, high = mean - half, mean + half
-    verdict = "IMPROVED" if low > 0 else "WORSENED" if high < 0 else "INCONCLUSIVE"
+    up, down = ("WORSENED", "IMPROVED") if lower_is_better else ("IMPROVED", "WORSENED")
+    verdict = up if low > 0 else down if high < 0 else "INCONCLUSIVE"
     return {
         "n": n,
         "verdict": verdict,
@@ -162,7 +165,7 @@ async def report() -> dict[str, Any]:
             "click_change": interval(values["clicks"]),
             "ctr_change_pp": interval(values["ctr_pp"]),
             # Negative position change is better (closer to the top).
-            "position_change": interval(values["position"]),
+            "position_change": interval(values["position"], lower_is_better=True),
         }
         for (dimension, key, window), values in sorted(groups.items())
     ]
