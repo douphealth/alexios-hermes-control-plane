@@ -583,7 +583,7 @@ def summarize(effects: Iterable[EditEffect]) -> list[dict[str, Any]]:
                 "impressions_per_week": learning.interval(slot["impressions"]),
                 "ctr_pp": learning.interval(slot["ctr_pp"]),
                 # Negative is better (closer to the top).
-                "position": learning.interval(slot["position"]),
+                "position": learning.interval(slot["position"], lower_is_better=True),
             }
         )
     return rows

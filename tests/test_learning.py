@@ -14,6 +14,15 @@ def test_interval_needs_enough_data_and_a_one_sided_interval() -> None:
     assert noisy["verdict"] == "INCONCLUSIVE" and noisy["low"] < 0 < noisy["high"]
 
 
+def test_a_position_that_moves_up_is_an_improvement() -> None:
+    up, down = [-2, -1.5, -3, -2.5, -2], [2, 1.5, 3, 2.5, 2]
+    assert learning.interval(up, lower_is_better=True)["verdict"] == "IMPROVED"
+    assert learning.interval(down, lower_is_better=True)["verdict"] == "WORSENED"
+    noisy = learning.interval([10, -12, 8, -9, 1], lower_is_better=True)
+    assert noisy["verdict"] == "INCONCLUSIVE"
+    assert learning.interval([-1, -2], lower_is_better=True)["verdict"] == "INSUFFICIENT_DATA"
+
+
 async def _mutation(
     connection: asyncpg.Connection, mutation_id: str, url: str, *, rolled_back: bool = False
 ) -> None:
@@ -128,4 +137,6 @@ async def test_report_separates_execution_from_impact(database: None) -> None:
     by_dim = {(i["dimension"], i["group"], i["window_days"]): i for i in result["impact"]}
     clicks = by_dim[("intervention", "TITLE", 28)]["click_change"]
     assert clicks["n"] == 5 and clicks["verdict"] == "IMPROVED" and clicks["mean"] == 10.0
+    position = by_dim[("intervention", "TITLE", 28)]["position_change"]  # 6 to 5: moved up
+    assert position["mean"] == -1.0 and position["verdict"] == "IMPROVED"
     assert by_dim[("opportunity_code", "UNLINKED", 28)]["click_change"]["n"] == 5
