@@ -1,7 +1,7 @@
 """AEO Engine evidence (activities/engine_evidence.py) on SYNTHETIC fixtures."""
 
 import json
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 
 import httpx
@@ -260,6 +260,8 @@ async def test_probe_needs_a_real_fresh_read(
 ) -> None:
     monkeypatch.setenv("PORTFOLIO_SITES_JSON", json.dumps([{"site": SITE, "name": "x"}]))
     get_settings.cache_clear()
+    today = datetime.now(UTC).date().isoformat()  # the probe reads the real clock
+    served["files"][f"data/geo/{SITE}.json"] = json.dumps(geo(updated=today)).encode()
     [fresh] = await integration_probes.probe_aeo_engine(get_settings())
     assert fresh["integration"] == "aeo_engine" and fresh["status"] == "VERIFIED"
     assert "1 fresh" in fresh["detail"] and "ownership v3" in fresh["detail"]
@@ -276,12 +278,12 @@ async def test_probe_needs_a_real_fresh_read(
         json.dumps([{"site": SITE, "name": "x"}, {"site": "y.test", "name": "y"}]),
     )
     get_settings.cache_clear()
-    served["files"]["data/geo/y.test.json"] = json.dumps(geo()).encode()
+    served["files"]["data/geo/y.test.json"] = json.dumps(geo(updated=today)).encode()
     [mixed] = await integration_probes.probe_aeo_engine(get_settings())
     assert mixed["status"] == "DEGRADED" and "1 fresh, 1 stale" in mixed["detail"]
 
     served["files"]["contracts/ownership.yaml"] = b"version: 9\n"
-    served["files"][f"data/geo/{SITE}.json"] = json.dumps(geo()).encode()
+    served["files"][f"data/geo/{SITE}.json"] = json.dumps(geo(updated=today)).encode()
     [refused] = await integration_probes.probe_aeo_engine(get_settings())
     assert refused["status"] == "DEGRADED" and "unknown ownership version" in refused["detail"]
     assert "read-only-secret" not in json.dumps([fresh, stale, mixed, refused])
